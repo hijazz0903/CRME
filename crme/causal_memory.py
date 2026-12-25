@@ -9,8 +9,15 @@ import numpy as np
 CAUSAL_CACHE_VERSION = "causal_v1"
 
 
+def _extractor_source_sha256() -> str:
+    """LF-normalized SHA-256 of this module recorded as provenance metadata in new caches."""
+    with open(os.path.abspath(__file__), "rb") as source:
+        raw = source.read().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _compute_causal_fingerprint(tkg: dict, params: dict) -> str:
-    """Full SHA-256 over dataset splits (content & row order) + causal extraction params."""
+    """Hash dataset splits, causal extraction parameters, and CAUSAL_CACHE_VERSION."""
     h = hashlib.sha256()
     meta = {
         "cache_version": CAUSAL_CACHE_VERSION,
@@ -581,6 +588,7 @@ def extract_or_load_causal_memory(
     result = {
         "cache_version": np.array(CAUSAL_CACHE_VERSION),
         "cache_fingerprint": np.array(expected_fp),
+        "extractor_source_sha256": np.array(_extractor_source_sha256()),
         "extract_time": np.array([extract_time], dtype=np.float64),
         "ent_med_offsets": med_off,
         "ent_med_rels": med_rels,

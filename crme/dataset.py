@@ -4,17 +4,20 @@ import time
 import random
 import hashlib
 import tempfile
+from pathlib import Path
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import torch
 
 CACHE_VERSION = "v3"
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 DATASET_DIRS = {
     "YAGO": "data/YAGO",
     "ICEWS14": "data/ICEWS14",
+    "ICEWS18": "data/ICEWS18",
     "WIKI": "data/WIKI",
     "GDELT": "data/GDELT_REGCN",
     "GDELT_REGCN": "data/GDELT_REGCN",
@@ -83,7 +86,14 @@ def load_raw_tkg(dataset_name: str, dedup_cross_split: bool = True, data_root: s
         sub = rel_dir[len("data/"):] if rel_dir.startswith("data/") else dataset_name
         data_dir = os.path.join(data_root, sub)
     else:
-        data_dir = DATASET_DIRS.get(dataset_name, f"data/{dataset_name}")
+        rel_dir = DATASET_DIRS.get(dataset_name, f"data/{dataset_name}")
+        data_dir = rel_dir
+        # Keep current-working-directory resolution first for custom layouts, then fall back
+        # to the repository root so imports and runners work from any launch directory.
+        if not os.path.isdir(data_dir):
+            repo_candidate = REPO_ROOT / rel_dir
+            if repo_candidate.is_dir():
+                data_dir = str(repo_candidate)
     with open(os.path.join(data_dir, "stat.txt")) as f:
         stat = f.read().strip().split()
     if len(stat) < 2:
@@ -520,6 +530,41 @@ def _extract_chunk_worker(args):
     return out_idx, out_pr, out_pd, out_pl, out_reached, out_nf, out_ni
 
 
+def _compute_r7_per_query_caps(train_arr: np.ndarray, max_paths: int, rel_path_cap: int):
+    """
+    Legacy pre-allocation helper for CRME Rule R7 (kept for backwards compatibility).
+    Note: extract_or_load_paths uses post-extraction water-filling `_enforce_r7_budget`
+    over ALL candidate paths (reached + weak) so zero budget is wasted on 0-path queries
+    and sum(reached + weak) <= rel_path_cap strictly holds on the final training tensor.
+    """
+    n = len(train_arr)
+    if rel_path_cap <= 0:
+        return np.full(n, max_paths, dtype=np.int32)
+
+    caps = np.zeros(n, dtype=np.int32)
+    by_rel = defaultdict(list)
+    for idx in range(n):
+        by_rel[int(train_arr[idx, 1])].append(idx)
+
+    rng = np.random.default_rng(42)
+    for r in sorted(by_rel.keys()):
+        idxs = np.array(by_rel[r], dtype=np.int32)
+        m = len(idxs)
+        if m * max_paths <= rel_path_cap:
+            caps[idxs] = max_paths
+        elif m <= rel_path_cap:
+            base = rel_path_cap // m
+            rem = rel_path_cap % m
+            caps[idxs] = base
+            if rem > 0:
+                chosen = rng.choice(idxs, size=rem, replace=False)
+                caps[chosen] += 1
+        else:
+            chosen = rng.choice(idxs, size=rel_path_cap, replace=False)
+            caps[chosen] = 1
+    return caps
+
+
 def _enforce_r7_budget(
     train_arr: np.ndarray,
     path_rels: np.ndarray,
@@ -586,10 +631,18 @@ def _enforce_r7_budget(
         )
 
 
+def _extractor_source_sha256() -> str:
+    """LF-normalized SHA-256 of this module recorded as provenance metadata in new caches."""
+    with open(os.path.abspath(__file__), "rb") as source:
+        raw = source.read().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _compute_cache_fingerprint(tkg: dict, params: dict) -> str:
     """
     Compute a full SHA-256 fingerprint over dataset metadata, exact split contents & row order,
-    and canonical extraction parameters (including exact float repr of rho and CACHE_VERSION).
+    canonical extraction parameters, and CACHE_VERSION (OS/line-ending invariant and
+    backward-compatible with existing v3 caches).
     """
     h = hashlib.sha256()
     meta = {
@@ -950,15 +1003,8 @@ def extract_or_load_paths(
                 split_offsets[sp],
             ))
 
-        if not tasks:
-            outputs = []
-        elif len(tasks) == 1:
-            outputs = [_extract_chunk_worker(tasks[0])]
-        else:
-            with ProcessPoolExecutor(max_workers=len(tasks)) as ex:
-                outputs = list(ex.map(_extract_chunk_worker, tasks))
-
-        for out_idx, out_pr, out_pd, out_pl, out_rc, out_nf, out_ni in outputs:
+        def _store_chunk_output(output):
+            out_idx, out_pr, out_pd, out_pl, out_rc, out_nf, out_ni = output
             path_rels[out_idx] = out_pr
             path_dts[out_idx] = out_pd
             path_lens[out_idx] = out_pl
@@ -966,6 +1012,17 @@ def extract_or_load_paths(
             if is_train:
                 neg_fwd[out_idx] = out_nf
                 neg_inv[out_idx] = out_ni
+
+        if not tasks:
+            pass
+        elif len(tasks) == 1:
+            _store_chunk_output(_extract_chunk_worker(tasks[0]))
+        else:
+            # Consume worker results in map order and write each chunk immediately. Keeping a
+            # list of all outputs duplicates the large split arrays in host RAM, especially GDELT.
+            with ProcessPoolExecutor(max_workers=len(tasks)) as ex:
+                for output in ex.map(_extract_chunk_worker, tasks):
+                    _store_chunk_output(output)
 
         # R7: Strict hard per-relation budget over ALL training candidate paths (reached + weak)
         if is_train and crme_rules and eff_cap > 0:
@@ -983,6 +1040,7 @@ def extract_or_load_paths(
     result["extract_time"] = np.array([extract_time], dtype=np.float64)
     result["cache_version"] = np.array(CACHE_VERSION)
     result["cache_fingerprint"] = np.array(expected_fp)
+    result["extractor_source_sha256"] = np.array(_extractor_source_sha256())
 
     # Atomic save: write temp file in cache_dir, close, then os.replace
     tmp_path = None

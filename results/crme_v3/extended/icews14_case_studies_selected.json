@@ -1,0 +1,601 @@
+{
+  "case1_long_range_pair": {
+    "test_idx": 3188,
+    "query": {
+      "head_id": 10,
+      "head": "France",
+      "rel_id": 62,
+      "rel": "Employ aerial weapons",
+      "tail_id": 8,
+      "tail": "Iraq",
+      "t_idx": 345,
+      "date": "2014-12-12",
+      "unseen_head_in_train": false,
+      "unseen_tail_in_train": false
+    },
+    "rme": {
+      "rank": 46.0,
+      "gold_prob": 0.0016,
+      "top3": [
+        {
+          "rel": "Engage in diplomatic cooperation",
+          "prob": 0.1186
+        },
+        {
+          "rel": "Make statement",
+          "prob": 0.108
+        },
+        {
+          "rel": "Consult",
+          "prob": 0.0923
+        }
+      ]
+    },
+    "crme": {
+      "rank": 1.0,
+      "gold_prob": 0.3599,
+      "top3": [
+        {
+          "rel": "Employ aerial weapons",
+          "prob": 0.3599
+        },
+        {
+          "rel": "Use conventional military force",
+          "prob": 0.1626
+        },
+        {
+          "rel": "Engage in diplomatic cooperation",
+          "prob": 0.0684
+        }
+      ]
+    },
+    "gates": {
+      "g_ht": 0.3962,
+      "g_pair": 0.8579,
+      "g_h": 0.5487,
+      "g_t": 0.5313,
+      "g_inter": 0.3046,
+      "gamma_rec": 2.0
+    },
+    "l3_paths_crme": [],
+    "causal_pair_history_count": 60,
+    "causal_pair_history_latest6": [
+      {
+        "date": "2014-11-29",
+        "dt": 13,
+        "dir": "fwd",
+        "rel": "Employ aerial weapons"
+      },
+      {
+        "date": "2014-11-26",
+        "dt": 16,
+        "dir": "fwd",
+        "rel": "Employ aerial weapons"
+      },
+      {
+        "date": "2014-11-22",
+        "dt": 20,
+        "dir": "fwd",
+        "rel": "Mobilize or increase armed forces"
+      },
+      {
+        "date": "2014-11-19",
+        "dt": 23,
+        "dir": "fwd",
+        "rel": "Use conventional military force"
+      },
+      {
+        "date": "2014-11-17",
+        "dt": 25,
+        "dir": "fwd",
+        "rel": "Employ aerial weapons"
+      },
+      {
+        "date": "2014-11-15",
+        "dt": 27,
+        "dir": "fwd",
+        "rel": "Praise or endorse"
+      }
+    ],
+    "head_role_history_total": 835,
+    "head_role_top4": [
+      [
+        "Host a visit",
+        182
+      ],
+      [
+        "Consult",
+        94
+      ],
+      [
+        "Arrest, detain, or charge with legal action",
+        54
+      ],
+      [
+        "Express intent to meet or negotiate",
+        45
+      ]
+    ],
+    "tail_role_history_total": 1688,
+    "tail_role_top4": [
+      [
+        "Make statement",
+        346
+      ],
+      [
+        "Make a visit",
+        155
+      ],
+      [
+        "Occupy territory",
+        110
+      ],
+      [
+        "Praise or endorse",
+        109
+      ]
+    ],
+    "effective_branch_norms": {
+      "ht": 0.0,
+      "pair": 9.913,
+      "h": 7.512,
+      "t": 9.894,
+      "inter": 1.505
+    },
+    "effective_branch_share_pct": {
+      "ht": 0.0,
+      "pair": 34.4,
+      "h": 26.1,
+      "t": 34.3,
+      "inter": 5.2
+    },
+    "recur_residual_on_gold": 4.348
+  },
+  "case2_multipath_conf_arbitration": {
+    "test_idx": 2813,
+    "query": {
+      "head_id": 46,
+      "head": "United Arab Emirates",
+      "rel_id": 46,
+      "rel": "Reduce or break diplomatic relations",
+      "tail_id": 58,
+      "tail": "Qatar",
+      "t_idx": 344,
+      "date": "2014-12-11",
+      "unseen_head_in_train": false,
+      "unseen_tail_in_train": false
+    },
+    "rme": {
+      "rank": 20.0,
+      "gold_prob": 0.0096,
+      "top3": [
+        {
+          "rel": "Make statement",
+          "prob": 0.2198
+        },
+        {
+          "rel": "Criticize or denounce",
+          "prob": 0.0639
+        },
+        {
+          "rel": "Accuse",
+          "prob": 0.0623
+        }
+      ]
+    },
+    "crme": {
+      "rank": 1.0,
+      "gold_prob": 0.4449,
+      "top3": [
+        {
+          "rel": "Reduce or break diplomatic relations",
+          "prob": 0.4449
+        },
+        {
+          "rel": "Accuse",
+          "prob": 0.1101
+        },
+        {
+          "rel": "Retreat or surrender militarily",
+          "prob": 0.0745
+        }
+      ]
+    },
+    "gates": {
+      "g_ht": 0.4136,
+      "g_pair": 0.8609,
+      "g_h": 0.5468,
+      "g_t": 0.5323,
+      "g_inter": 0.3224,
+      "gamma_rec": 2.0
+    },
+    "l3_paths_crme": [
+      {
+        "len": 1,
+        "rels": [
+          "Reduce or break diplomatic relations"
+        ],
+        "dts": [
+          2
+        ],
+        "beta": 0.2537
+      },
+      {
+        "len": 1,
+        "rels": [
+          "Retreat or surrender militarily"
+        ],
+        "dts": [
+          2
+        ],
+        "beta": 0.2393
+      },
+      {
+        "len": 1,
+        "rels": [
+          "Accuse"
+        ],
+        "dts": [
+          2
+        ],
+        "beta": 0.1579
+      },
+      {
+        "len": 2,
+        "rels": [
+          "[INV] Meet at a 'third' location",
+          "Express intent to release persons or property"
+        ],
+        "dts": [
+          1,
+          1
+        ],
+        "beta": 0.1102
+      },
+      {
+        "len": 2,
+        "rels": [
+          "Meet at a 'third' location",
+          "Express intent to release persons or property"
+        ],
+        "dts": [
+          1,
+          1
+        ],
+        "beta": 0.1029
+      },
+      {
+        "len": 2,
+        "rels": [
+          "Praise or endorse",
+          "[INV] Express intent to engage in diplomatic cooperation (such as policy support)"
+        ],
+        "dts": [
+          2,
+          1
+        ],
+        "beta": 0.0809
+      },
+      {
+        "len": 4,
+        "rels": [
+          "[INV] Meet at a 'third' location",
+          "Host a visit",
+          "Praise or endorse",
+          "Make a visit"
+        ],
+        "dts": [
+          1,
+          3,
+          2,
+          2
+        ],
+        "beta": 0.0276
+      },
+      {
+        "len": 4,
+        "rels": [
+          "[INV] Meet at a 'third' location",
+          "Host a visit",
+          "Praise or endorse",
+          "[INV] Host a visit"
+        ],
+        "dts": [
+          1,
+          3,
+          2,
+          2
+        ],
+        "beta": 0.0276
+      }
+    ],
+    "causal_pair_history_count": 71,
+    "causal_pair_history_latest6": [
+      {
+        "date": "2014-12-09",
+        "dt": 2,
+        "dir": "fwd",
+        "rel": "Reduce or break diplomatic relations"
+      },
+      {
+        "date": "2014-12-09",
+        "dt": 2,
+        "dir": "fwd",
+        "rel": "Retreat or surrender militarily"
+      },
+      {
+        "date": "2014-12-09",
+        "dt": 2,
+        "dir": "fwd",
+        "rel": "Accuse"
+      },
+      {
+        "date": "2014-12-03",
+        "dt": 8,
+        "dir": "fwd",
+        "rel": "Reduce or break diplomatic relations"
+      },
+      {
+        "date": "2014-11-28",
+        "dt": 13,
+        "dir": "fwd",
+        "rel": "Accuse"
+      },
+      {
+        "date": "2014-11-28",
+        "dt": 13,
+        "dir": "fwd",
+        "rel": "Engage in diplomatic cooperation"
+      }
+    ],
+    "head_role_history_total": 277,
+    "head_role_top4": [
+      [
+        "Host a visit",
+        45
+      ],
+      [
+        "Consult",
+        31
+      ],
+      [
+        "Arrest, detain, or charge with legal action",
+        29
+      ],
+      [
+        "Reduce or break diplomatic relations",
+        27
+      ]
+    ],
+    "tail_role_history_total": 308,
+    "tail_role_top4": [
+      [
+        "Reduce or break diplomatic relations",
+        56
+      ],
+      [
+        "Make statement",
+        41
+      ],
+      [
+        "Make a visit",
+        37
+      ],
+      [
+        "Accuse",
+        35
+      ]
+    ],
+    "effective_branch_norms": {
+      "ht": 13.722,
+      "pair": 11.142,
+      "h": 7.967,
+      "t": 8.069,
+      "inter": 1.437
+    },
+    "effective_branch_share_pct": {
+      "ht": 32.4,
+      "pair": 26.3,
+      "h": 18.8,
+      "t": 19.1,
+      "inter": 3.4
+    },
+    "recur_residual_on_gold": 4.977
+  },
+  "case3_unseen_inductive_role": {
+    "test_idx": 4224,
+    "query": {
+      "head_id": 345,
+      "head": "Military (United Kingdom)",
+      "rel_id": 11,
+      "rel": "Use conventional military force",
+      "tail_id": 5426,
+      "tail": "Armed Rebel (Ireland)",
+      "t_idx": 349,
+      "date": "2014-12-16",
+      "unseen_head_in_train": false,
+      "unseen_tail_in_train": true
+    },
+    "rme": {
+      "rank": 12.0,
+      "gold_prob": 0.0169,
+      "top3": [
+        {
+          "rel": "Host a visit",
+          "prob": 0.2442
+        },
+        {
+          "rel": "Consult",
+          "prob": 0.1276
+        },
+        {
+          "rel": "Arrest, detain, or charge with legal action",
+          "prob": 0.0452
+        }
+      ]
+    },
+    "crme": {
+      "rank": 1.0,
+      "gold_prob": 0.3844,
+      "top3": [
+        {
+          "rel": "Use conventional military force",
+          "prob": 0.3844
+        },
+        {
+          "rel": "Make statement",
+          "prob": 0.0706
+        },
+        {
+          "rel": "fight with small arms and light weapons",
+          "prob": 0.0389
+        }
+      ]
+    },
+    "gates": {
+      "g_ht": 0.268,
+      "g_pair": 0.8234,
+      "g_h": 0.5679,
+      "g_t": 0.5678,
+      "g_inter": 0.3174,
+      "gamma_rec": 2.0
+    },
+    "l3_paths_crme": [],
+    "causal_pair_history_count": 0,
+    "causal_pair_history_latest6": [],
+    "head_role_history_total": 41,
+    "head_role_top4": [
+      [
+        "Use conventional military force",
+        9
+      ],
+      [
+        "Provide humanitarian aid",
+        6
+      ],
+      [
+        "Mobilize or increase armed forces",
+        4
+      ],
+      [
+        "Express intent to engage in diplomatic cooperation (such as policy support)",
+        3
+      ]
+    ],
+    "tail_role_history_total": 0,
+    "tail_role_top4": [],
+    "effective_branch_norms": {
+      "ht": 0.0,
+      "pair": 0.0,
+      "h": 10.932,
+      "t": 2.893,
+      "inter": 1.899
+    },
+    "effective_branch_share_pct": {
+      "ht": 0.0,
+      "pair": 0.0,
+      "h": 69.5,
+      "t": 18.4,
+      "inter": 12.1
+    },
+    "recur_residual_on_gold": 0.0
+  },
+  "case4_unseen_inductive_alt": {
+    "test_idx": 6225,
+    "query": {
+      "head_id": 204,
+      "head": "Militant (Yemen)",
+      "rel_id": 10,
+      "rel": "Use unconventional violence",
+      "tail_id": 6091,
+      "tail": "Intelligence (Yemen)",
+      "t_idx": 358,
+      "date": "2014-12-25",
+      "unseen_head_in_train": false,
+      "unseen_tail_in_train": true
+    },
+    "rme": {
+      "rank": 9.0,
+      "gold_prob": 0.0318,
+      "top3": [
+        {
+          "rel": "Make statement",
+          "prob": 0.2475
+        },
+        {
+          "rel": "Consult",
+          "prob": 0.1589
+        },
+        {
+          "rel": "Make an appeal or request",
+          "prob": 0.0736
+        }
+      ]
+    },
+    "crme": {
+      "rank": 1.0,
+      "gold_prob": 0.4309,
+      "top3": [
+        {
+          "rel": "Use unconventional violence",
+          "prob": 0.4309
+        },
+        {
+          "rel": "fight with small arms and light weapons",
+          "prob": 0.1334
+        },
+        {
+          "rel": "Abduct, hijack, or take hostage",
+          "prob": 0.1326
+        }
+      ]
+    },
+    "gates": {
+      "g_ht": 0.3007,
+      "g_pair": 0.8399,
+      "g_h": 0.5663,
+      "g_t": 0.5584,
+      "g_inter": 0.3195,
+      "gamma_rec": 2.0
+    },
+    "l3_paths_crme": [],
+    "causal_pair_history_count": 0,
+    "causal_pair_history_latest6": [],
+    "head_role_history_total": 71,
+    "head_role_top4": [
+      [
+        "Use unconventional violence",
+        37
+      ],
+      [
+        "Abduct, hijack, or take hostage",
+        9
+      ],
+      [
+        "Assassinate",
+        7
+      ],
+      [
+        "fight with small arms and light weapons",
+        5
+      ]
+    ],
+    "tail_role_history_total": 0,
+    "tail_role_top4": [],
+    "effective_branch_norms": {
+      "ht": 0.0,
+      "pair": 0.0,
+      "h": 10.714,
+      "t": 2.88,
+      "inter": 2.683
+    },
+    "effective_branch_share_pct": {
+      "ht": 0.0,
+      "pair": 0.0,
+      "h": 65.8,
+      "t": 17.7,
+      "inter": 16.5
+    },
+    "recur_residual_on_gold": 0.0
+  }
+}

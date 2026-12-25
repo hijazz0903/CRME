@@ -24,7 +24,7 @@ class Chomp1d(nn.Module):
 
 
 class TemporalBlock(nn.Module):
-    """Causal dilated residual block."""
+    """Causal dilated residual block following Bai et al. (2018) [3]."""
 
     def __init__(self, n_inputs: int, n_outputs: int, kernel_size: int, dilation: int, dropout: float = 0.1):
         super().__init__()
@@ -66,14 +66,37 @@ class TCN(nn.Module):
         return self.network(x.transpose(1, 2)).transpose(1, 2)
 
 
+class ConfidenceHead(nn.Module):
+    """
+    CRME v1 Section 4.3.2 (Eqs. 4.6-4.7):
+    Independent confidence projection space W_c in R^{d x d} and scoring vector w in R^d:
+        z_p = W_c h_p
+        c_hat_p = sigmoid((w^T z_p) / sqrt(d))
+    """
+
+    def __init__(self, dim: int):
+        super().__init__()
+        self.dim = dim
+        self.W_c = nn.Linear(dim, dim, bias=False)
+        self.w = nn.Linear(dim, 1, bias=False)
+
+    def forward(self, h_paths: torch.Tensor):
+        # h_paths: (B, M, D)
+        z_p = self.W_c(h_paths)                                 # (B, M, D)
+        logits = self.w(z_p).squeeze(-1) / math.sqrt(self.dim)  # (B, M)
+        c_hat = torch.sigmoid(logits)                           # (B, M) in (0, 1)
+        return logits, c_hat
+
+
 class ContextConfidenceHead(nn.Module):
     """
-    Context- & Structure-Aware Confidence Head:
-    Scores each short-range H-T path using:
+    CRME v2 Context- & Structure-Aware Confidence Head:
+    Conditions path quality scoring on:
       1. Path representation h_p (B, M, D)
-      2. Query entity-role context interaction h_p * LayerNorm(W_q([h_h || h_t]))
-      3. Structural path features f_p = [1/len_p, mean_dt/L, min_dt/L, max_dt/L]
-    Outputs unconstrained confidence logits u_p and probabilities c_hat_p = sigmoid(u_p).
+      2. Query shared-path context interaction h_p * q_ctx (when use_context=True),
+         where q_ctx = LayerNorm(W_q([h_h || h_t]))
+      3. Compact structural features f_p = [1/len_p, mean_dt/L, min_dt/L, max_dt/L] (when use_context=True)
+    Outputs unconstrained confidence logits u_p and calibrated probabilities c_hat_p = sigmoid(u_p).
     """
 
     def __init__(self, dim: int, use_context: bool = True, dropout: float = 0.1):
@@ -81,15 +104,22 @@ class ContextConfidenceHead(nn.Module):
         self.dim = dim
         self.use_context = use_context
         hidden = max(64, dim // 2)
+        self.path_norm = nn.LayerNorm(dim)
         if use_context:
             self.ctx_proj = nn.Sequential(
                 nn.Linear(2 * dim, dim),
                 nn.LayerNorm(dim),
                 nn.Tanh(),
             )
-            in_dim = 2 * dim + 4
+            self.struct_proj = nn.Sequential(
+                nn.Linear(4, 32),
+                nn.LayerNorm(32),
+                nn.GELU(),
+            )
+            in_dim = 2 * dim + 32
         else:
             self.ctx_proj = None
+            self.struct_proj = None
             in_dim = dim
         self.mlp = nn.Sequential(
             nn.Linear(in_dim, hidden),
@@ -108,65 +138,95 @@ class ContextConfidenceHead(nn.Module):
         h_t: torch.Tensor = None,
         path_struct: torch.Tensor = None,
     ):
-        B, M, _ = h_paths.shape
+        B, M, D = h_paths.shape
+        hp_n = self.path_norm(h_paths)
         if self.use_context and h_h is not None and h_t is not None:
-            q_ctx = self.ctx_proj(torch.cat([h_h, h_t], dim=-1)).unsqueeze(1)
-            inter = h_paths * q_ctx
+            q_ctx = self.ctx_proj(torch.cat([h_h, h_t], dim=-1)).unsqueeze(1)  # (B, 1, D)
+            inter = hp_n * q_ctx                                                # (B, M, D)
             if path_struct is None:
                 path_struct = h_paths.new_zeros((B, M, 4))
-            feats = torch.cat([h_paths, inter, path_struct], dim=-1)
+            s_emb = self.struct_proj(path_struct)                               # (B, M, 32)
+            feats = torch.cat([hp_n, inter, s_emb], dim=-1)
         else:
-            feats = h_paths
-        logits = self.mlp(feats).squeeze(-1)
+            feats = hp_n
+        logits = self.mlp(feats).squeeze(-1)  # (B, M) unconstrained
         c_hat = torch.sigmoid(logits)
         return logits, c_hat
 
 
 class HTPathEncoder(nn.Module):
     """
-    Short-range Head-to-Tail (H-T) path encoder with causal TCN, masked intra-path
-    self-attention, and Stage-1 prior-guided confidence aggregation.
+    RME Section 3.5 (Eqs. 8-13) + Table 5 aggregation modes,
+    upgraded with CRME Stage-1 confidence-weighted aggregation (Section 4.3.3, Eqs. 4.9-4.10).
     """
 
     def __init__(
         self,
         dim: int,
         max_paths: int = 8,
+        ht_agg: str = "len-weight",
         dropout: float = 0.1,
-        use_ht_conf: bool = True,
-        use_conf_ctx: bool = True,
+        v2_stage1_mode: str = "prior_logit",
+        v2_conf_ctx: bool = True,
     ):
         super().__init__()
         self.dim = dim
         self.max_paths = max_paths
-        self.use_ht_conf = use_ht_conf
+        self.ht_agg = ht_agg
+        self.v2_stage1_mode = v2_stage1_mode
+        self.v2_conf_ctx = v2_conf_ctx
 
         self.tcn = TCN(dim, num_levels=2, kernel_size=2, dropout=dropout)
+
+        # Intra-path self-attention (Eqs. 10-12)
         self.W_q = nn.Linear(dim, dim, bias=False)
         self.W_k = nn.Linear(dim, dim, bias=False)
         self.W_v = nn.Linear(dim, dim, bias=False)
 
-        self.conf_head = ContextConfidenceHead(dim, use_context=use_conf_ctx, dropout=dropout)
-        self.alpha_conf = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
-        self.alpha_len = nn.Parameter(torch.tensor(1.0, dtype=torch.float32))
-        self.alpha_dt = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
+        # Multi-path aggregation modules
+        if ht_agg == "confidence":
+            self.conf_head = ConfidenceHead(dim)
+        elif ht_agg == "confidence_v2":
+            self.conf_head = ContextConfidenceHead(dim, use_context=v2_conf_ctx, dropout=dropout)
+            # Learnable log-prior / confidence scales for Stage-1 unconstrained Softmax:
+            # u_tilde = alpha_conf * u_p - alpha_len * log(len_p) - alpha_dt * (mean_dt / L)
+            self.alpha_conf = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
+            self.alpha_len = nn.Parameter(torch.tensor(1.0, dtype=torch.float32))
+            self.alpha_dt = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
+        elif ht_agg == "concat":
+            self.concat_proj = nn.Linear(max_paths * dim, dim)
+        elif ht_agg == "self-attn":
+            self.p_Wq = nn.Linear(dim, dim, bias=False)
+            self.p_Wk = nn.Linear(dim, dim, bias=False)
+            self.p_Wv = nn.Linear(dim, dim, bias=False)
+        elif ht_agg == "attn":
+            self.path_attn = nn.Sequential(
+                nn.Linear(dim, dim // 2),
+                nn.Tanh(),
+                nn.Linear(dim // 2, 1, bias=False),
+            )
+        elif ht_agg == "w-mean":
+            w = torch.tensor([1.0 / (i + 1) for i in range(max_paths)], dtype=torch.float32)
+            self.register_buffer("fixed_weights", w)
 
     def encode_individual_paths(
         self,
         rel_emb_table: nn.Embedding,
-        path_rels: torch.Tensor,
-        path_dts: torch.Tensor,
-        path_lens: torch.Tensor,
+        path_rels: torch.Tensor,   # (B, M, K)
+        path_dts: torch.Tensor,    # (B, M, K)
+        path_lens: torch.Tensor,   # (B, M)
         decay_lambda: float,
     ) -> torch.Tensor:
+        """Encode each valid path p into h_p in R^d (Eqs. 8-13)."""
         B, M, K = path_rels.shape
         device = path_rels.device
         d = self.dim
 
         pos = torch.arange(K, device=device).view(1, 1, K)
-        hop_mask = pos < path_lens.unsqueeze(-1)
-        path_valid = path_lens > 0
+        hop_mask = pos < path_lens.unsqueeze(-1)  # (B, M, K)
+        path_valid = path_lens > 0                # (B, M)
 
+        # Eq. (8): time-decayed relation embeddings
         emb = rel_emb_table(path_rels)
         gamma = (decay_lambda ** path_dts.float()).unsqueeze(-1)
         p_ht = emb * gamma * hop_mask.unsqueeze(-1).float()
@@ -179,20 +239,36 @@ class HTPathEncoder(nn.Module):
             hm_v = hop_mask.view(B * M, K)[flat_valid]
             lens_v = path_lens.view(-1)[flat_valid].float()
 
+            # Eq. (9): TCN
             h_tcn = self.tcn(p_v) * hm_v.unsqueeze(-1).float()
+
+            # Eqs. (10)-(12): masked intra-path self-attention
             Q = self.W_q(h_tcn)
             K_mat = self.W_k(h_tcn)
             V = self.W_v(h_tcn)
             attn_scores = torch.bmm(Q, K_mat.transpose(1, 2)) / math.sqrt(d)
             attn_scores = attn_scores.masked_fill(~hm_v.unsqueeze(1), _mask_neg_value(attn_scores.dtype))
             attn_weights = F.softmax(attn_scores, dim=-1)
-            a_ht = torch.bmm(attn_weights, V) * hm_v.unsqueeze(-1).float()
-            h_paths[flat_valid] = a_ht.sum(dim=1) / lens_v.unsqueeze(-1).clamp(min=1.0)
+            a_ht = torch.bmm(attn_weights, V)
+
+            # Eq. (13): average over valid steps 1..k
+            a_ht = a_ht * hm_v.unsqueeze(-1).float()
+            h_valid = a_ht.sum(dim=1) / lens_v.unsqueeze(-1).clamp(min=1.0)
+            h_paths[flat_valid] = h_valid
 
         return h_paths.view(B, M, d)
 
     @staticmethod
-    def _compute_path_struct_features(path_dts: torch.Tensor, path_lens: torch.Tensor, history_len: int):
+    def _compute_path_struct_features(
+        path_dts: torch.Tensor,
+        path_lens: torch.Tensor,
+        history_len: int,
+    ):
+        """
+        Compute per-path structural features (B, M, 4):
+          [1 / len_p, mean_dt / L, min_dt / L, max_dt / L]
+        and mean_dt_norm = mean_dt / L (B, M) for Stage-1 recency prior.
+        """
         B, M, K = path_dts.shape
         device = path_dts.device
         pos = torch.arange(K, device=device).view(1, 1, K)
@@ -205,8 +281,10 @@ class HTPathEncoder(nn.Module):
         inv_len = torch.where(path_valid, 1.0 / lens_f, torch.zeros_like(lens_f))
         mean_dt = (dts_f * hop_mask.float()).sum(dim=-1) / lens_f
         mean_dt_norm = torch.where(path_valid, mean_dt / L, torch.zeros_like(lens_f))
+
         min_dt = dts_f.masked_fill(~hop_mask, L).min(dim=-1).values
         min_dt_norm = torch.where(path_valid, min_dt / L, torch.zeros_like(lens_f))
+
         max_dt = (dts_f * hop_mask.float()).max(dim=-1).values
         max_dt_norm = torch.where(path_valid, max_dt / L, torch.zeros_like(lens_f))
 
@@ -226,60 +304,155 @@ class HTPathEncoder(nn.Module):
         history_len: int = 3,
     ):
         B, M, _ = path_rels.shape
+        d = self.dim
         path_valid = path_lens > 0
-        reached_mask = (path_valid & (path_reached > 0)) if path_reached is not None else path_valid
-        rm_f = reached_mask.float()
-
-        h_paths = self.encode_individual_paths(rel_emb_table, path_rels, path_dts, path_lens, decay_lambda)
-        path_struct, mean_dt_norm = self._compute_path_struct_features(path_dts, path_lens, history_len)
-
-        conf_logits, c_hat = self.conf_head(h_paths, h_h=h_h, h_t=h_t, path_struct=path_struct)
-        h_h_det = h_h.detach() if h_h is not None else None
-        h_t_det = h_t.detach() if h_t is not None else None
-        conf_logits_detached, _ = self.conf_head(h_paths.detach(), h_h=h_h_det, h_t=h_t_det, path_struct=path_struct)
-
-        log_len = torch.log(path_lens.float().clamp(min=1.0))
-        if self.use_ht_conf:
-            agg_logits = (
-                self.alpha_conf * conf_logits
-                - self.alpha_len * log_len
-                - self.alpha_dt * mean_dt_norm
-            )
+        # Reached H-T closed paths mask (for Stage-1 aggregation)
+        if path_reached is not None:
+            reached_mask = path_valid & (path_reached > 0)
         else:
-            agg_logits = -log_len
+            reached_mask = path_valid
 
-        masked_logits = agg_logits.masked_fill(~reached_mask, _mask_neg_value(agg_logits.dtype))
-        beta = F.softmax(masked_logits, dim=-1) * rm_f
-        has_reached = reached_mask.any(dim=1, keepdim=True).float()
-        beta = beta * has_reached
-        h_ht = (h_paths * beta.unsqueeze(-1)).sum(dim=1)
-
-        n_rc = rm_f.sum(dim=1, keepdim=True)
-        log_cnt = torch.log1p(n_rc) / math.log(1.0 + max(M, 1))
-        max_c = (c_hat * rm_f).max(dim=1, keepdim=True).values
-        w_mean_c = (c_hat * beta).sum(dim=1, keepdim=True)
-        inv_len = path_struct[:, :, 0]
-        max_inv_len = (inv_len * rm_f).max(dim=1, keepdim=True).values
-        inv_dt = torch.where(reached_mask, 1.0 / (mean_dt_norm * float(max(history_len, 1))).clamp(min=1.0), torch.zeros_like(rm_f))
-        max_inv_dt = inv_dt.max(dim=1, keepdim=True).values
-        ht_evidence = torch.cat([has_reached, log_cnt, max_c, w_mean_c, max_inv_len, max_inv_dt], dim=-1) * has_reached
-
+        h_paths = self.encode_individual_paths(
+            rel_emb_table, path_rels, path_dts, path_lens, decay_lambda
+        )
+        rm_f = reached_mask.float()
         aux = {
             "h_paths": h_paths,
             "path_valid": path_valid,
             "reached_mask": reached_mask,
-            "conf_logits": conf_logits,
-            "conf_logits_detached": conf_logits_detached,
-            "c_hat": c_hat,
-            "beta": beta,
-            "ht_evidence": ht_evidence,
-            "path_struct": path_struct,
+            "conf_logits": None,
+            "c_hat": None,
+            "beta": None,
+            "ht_evidence": None,
+            "path_struct": None,
         }
+
+        if self.ht_agg == "confidence":
+            # CRME v1 Stage-1 (Eqs. 4.6-4.7, 4.9-4.10):
+            # Predict confidence for ALL valid paths (including R9 weak paths for BCE loss),
+            # but aggregate ONLY reached H-T closed paths with Softmax(c_hat).
+            conf_logits, c_hat = self.conf_head(h_paths)
+            # Auxiliary detached logits for clean multi-task BCE without distorting h_paths
+            conf_logits_detached, _ = self.conf_head(h_paths.detach())
+
+            c_for_softmax = c_hat.masked_fill(~reached_mask, _mask_neg_value(c_hat.dtype))
+            beta = F.softmax(c_for_softmax, dim=-1) * rm_f
+            # Zero out queries with zero reached paths
+            has_reached = reached_mask.any(dim=1, keepdim=True).float()
+            beta = beta * has_reached
+            h_ht = (h_paths * beta.unsqueeze(-1)).sum(dim=1)
+
+            aux["conf_logits"] = conf_logits
+            aux["conf_logits_detached"] = conf_logits_detached
+            aux["c_hat"] = c_hat
+            aux["beta"] = beta
+            return h_ht, aux
+
+        elif self.ht_agg == "confidence_v2":
+            # CRME v2/v3 Stage-1: Context- & Structure-Aware unconstrained logit Softmax
+            # with learnable length & recency log-priors.
+            # Stop-gradient isolation: conf_head is trained strictly by counterfactual L_conf
+            # (via conf_logits_detached) without conflicting L_pred gradients distorting z_k;
+            # alpha_conf / alpha_len / alpha_dt are trained end-to-end by L_pred.
+            path_struct, mean_dt_norm = self._compute_path_struct_features(path_dts, path_lens, history_len)
+            h_h_det = h_h.detach() if h_h is not None else None
+            h_t_det = h_t.detach() if h_t is not None else None
+            conf_logits_detached, c_hat_detached = self.conf_head(
+                h_paths.detach(), h_h=h_h_det, h_t=h_t_det, path_struct=path_struct
+            )
+            conf_logits = conf_logits_detached.detach()
+            c_hat = c_hat_detached.detach()
+
+            log_len = torch.log(path_lens.float().clamp(min=1.0))
+            a_conf = F.softplus(self.alpha_conf)
+            a_len = F.softplus(self.alpha_len)
+            a_dt = F.softplus(self.alpha_dt)
+            if self.v2_stage1_mode == "prior_logit":
+                agg_logits = (
+                    a_conf * conf_logits
+                    - a_len * log_len
+                    - a_dt * mean_dt_norm
+                )
+            elif self.v2_stage1_mode == "logit_only":
+                agg_logits = a_conf * conf_logits
+            elif self.v2_stage1_mode == "len_weight":
+                agg_logits = -log_len
+            else:
+                raise ValueError(f"Unknown v2_stage1_mode: {self.v2_stage1_mode}")
+
+            masked_logits = agg_logits.masked_fill(~reached_mask, _mask_neg_value(agg_logits.dtype))
+            beta = F.softmax(masked_logits, dim=-1) * rm_f
+            has_reached = reached_mask.any(dim=1, keepdim=True).float()
+            beta = beta * has_reached
+            h_ht = (h_paths * beta.unsqueeze(-1)).sum(dim=1)
+
+            # Compact 6-dim H-T evidence reliability summary for Stage-2 confidence-aware gating
+            n_rc = rm_f.sum(dim=1, keepdim=True)
+            log_cnt = torch.log1p(n_rc) / math.log(1.0 + max(M, 1))
+            max_c = (c_hat * rm_f).max(dim=1, keepdim=True).values
+            w_mean_c = (c_hat * beta).sum(dim=1, keepdim=True)
+            inv_len = path_struct[:, :, 0]
+            max_inv_len = (inv_len * rm_f).max(dim=1, keepdim=True).values
+            inv_dt = torch.where(reached_mask, 1.0 / (mean_dt_norm * float(max(history_len, 1))).clamp(min=1.0), torch.zeros_like(rm_f))
+            max_inv_dt = inv_dt.max(dim=-1, keepdim=True).values
+            ht_evidence = torch.cat([has_reached, log_cnt, max_c, w_mean_c, max_inv_len, max_inv_dt], dim=-1) * has_reached
+
+            aux["conf_logits"] = conf_logits
+            aux["conf_logits_detached"] = conf_logits_detached
+            aux["c_hat"] = c_hat
+            aux["beta"] = beta
+            aux["ht_evidence"] = ht_evidence
+            aux["path_struct"] = path_struct
+            return h_ht, aux
+
+        elif self.ht_agg == "len-weight":
+            inv_len = torch.where(reached_mask, 1.0 / path_lens.float().clamp(min=1.0), torch.zeros_like(rm_f))
+            denom = inv_len.sum(dim=1, keepdim=True).clamp(min=1e-8)
+            w = inv_len / denom
+            h_ht = (h_paths * w.unsqueeze(-1)).sum(dim=1)
+            aux["beta"] = w
+        elif self.ht_agg == "mean":
+            denom = rm_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+            h_ht = (h_paths * rm_f.unsqueeze(-1)).sum(dim=1) / denom
+        elif self.ht_agg == "concat":
+            h_ht = self.concat_proj((h_paths * rm_f.unsqueeze(-1)).reshape(B, M * d))
+            has_any = reached_mask.any(dim=1, keepdim=True).float()
+            h_ht = h_ht * has_any
+        elif self.ht_agg == "w-mean":
+            w_raw = self.fixed_weights[:M].unsqueeze(0) * rm_f
+            denom = w_raw.sum(dim=1, keepdim=True).clamp(min=1e-8)
+            w = w_raw / denom
+            h_ht = (h_paths * w.unsqueeze(-1)).sum(dim=1)
+        elif self.ht_agg == "attn":
+            scores = self.path_attn(h_paths).squeeze(-1)
+            scores = scores.masked_fill(~reached_mask, _mask_neg_value(scores.dtype))
+            w = F.softmax(scores, dim=-1) * rm_f
+            w = w / w.sum(dim=1, keepdim=True).clamp(min=1e-8)
+            h_ht = (h_paths * w.unsqueeze(-1)).sum(dim=1)
+            aux["beta"] = w
+        elif self.ht_agg == "self-attn":
+            Qp = self.p_Wq(h_paths)
+            Kp = self.p_Wk(h_paths)
+            Vp = self.p_Wv(h_paths)
+            sc = torch.bmm(Qp, Kp.transpose(1, 2)) / math.sqrt(d)
+            sc = sc.masked_fill(~reached_mask.unsqueeze(1), _mask_neg_value(sc.dtype))
+            aw = F.softmax(sc, dim=-1)
+            out = torch.bmm(aw, Vp) * rm_f.unsqueeze(-1)
+            denom = rm_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+            h_ht = out.sum(dim=1) / denom
+        else:
+            raise ValueError(f"Unknown ht_agg: {self.ht_agg}")
+
         return h_ht, aux
 
 
 class SharedPathEncoder(nn.Module):
-    """GPU EmbeddingBag pooling over short-range shared-head (P_hh) and shared-tail (P_tt) relations."""
+    """
+    Section 3.4 & 3.5 (Eqs. 2-7, 14-15):
+    Exact GPU EmbeddingBag pooling over P_hh(tau_k) and P_tt(tau_k),
+    time-decayed by gamma_k = lambda^(t_q - tau_k), chronologically ordered,
+    and independently encoded via TCN_hh and TCN_tt.
+    """
 
     def __init__(self, dim: int, num_e: int, num_t: int, csr: dict, dropout: float = 0.1):
         super().__init__()
@@ -287,6 +460,8 @@ class SharedPathEncoder(nn.Module):
         self.num_e = num_e
         self.num_t = num_t
 
+        # Non-persistent buffers: static graph CSR indices belong to the dataset config,
+        # not learned weights, preventing checkpoints from silently overriding runtime CSR configs.
         self.register_buffer("hh_offsets", torch.from_numpy(csr["hh_offsets"]).long(), persistent=False)
         self.register_buffer("hh_rels", torch.from_numpy(csr["hh_rels"]).long(), persistent=False)
         self.register_buffer("hh_weights", torch.from_numpy(csr["hh_weights"]).float(), persistent=False)
@@ -308,42 +483,38 @@ class SharedPathEncoder(nn.Module):
     ) -> torch.Tensor:
         device = slots.device
         N = slots.numel()
-        out = torch.zeros(N, emb_weight.shape[1], device=device, dtype=emb_weight.dtype)
+        D = emb_weight.shape[1]
 
         valid_slot = slots >= 0
-        if not valid_slot.any():
-            return out
-
         safe_slots = slots.clamp(min=0)
         starts = offsets[safe_slots]
         ends = offsets[safe_slots + 1]
-        lengths = torch.where(valid_slot, ends - starts, torch.zeros_like(starts))
-        total_nnz = int(lengths.sum().item())
-        if total_nnz == 0:
-            return out
+        lens = torch.where(valid_slot, ends - starts, torch.zeros_like(starts))
 
-        nz_mask = lengths > 0
-        nz_pos = torch.nonzero(nz_mask, as_tuple=False).squeeze(-1)
-        nz_starts = starts[nz_pos]
-        nz_lens = lengths[nz_pos]
+        total = int(lens.sum().item())
+        if total == 0:
+            return torch.zeros(N, D, device=device, dtype=emb_weight.dtype)
 
-        bag_offsets = torch.cumsum(nz_lens, dim=0) - nz_lens
-        global_idx = torch.arange(total_nnz, device=device, dtype=torch.long)
-        intra_idx = global_idx - torch.repeat_interleave(bag_offsets, nz_lens)
-        flat_csr_idx = torch.repeat_interleave(nz_starts, nz_lens) + intra_idx
+        bag_offsets = torch.zeros(N, dtype=torch.long, device=device)
+        if N > 1:
+            bag_offsets[1:] = lens[:-1].cumsum(0)
 
-        flat_rels = rels[flat_csr_idx]
-        flat_w = weights[flat_csr_idx].to(emb_weight.dtype)
+        flat_pos = (
+            torch.arange(total, device=device)
+            - bag_offsets.repeat_interleave(lens)
+            + starts.repeat_interleave(lens)
+        )
+        flat_rels = rels[flat_pos]
+        flat_weights = weights[flat_pos]
 
-        pooled_nz = F.embedding_bag(
+        pooled = F.embedding_bag(
             flat_rels,
             emb_weight,
-            offsets=bag_offsets,
-            per_sample_weights=flat_w,
+            bag_offsets,
             mode="sum",
+            per_sample_weights=flat_weights,
         )
-        out[nz_pos] = pooled_nz
-        return out
+        return pooled
 
     def forward(
         self,
@@ -375,13 +546,21 @@ class SharedPathEncoder(nn.Module):
         ).view(B, L, self.dim)
 
         gamma = (decay_lambda ** dts.float()).view(1, L, 1)
-        h_h = self.tcn_hh(p_hh * gamma)[:, -1, :]
-        h_t = self.tcn_tt(p_tt * gamma)[:, -1, :]
+        V_hh = p_hh * gamma
+        V_tt = p_tt * gamma
+
+        h_h = self.tcn_hh(V_hh)[:, -1, :]
+        h_t = self.tcn_tt(V_tt)[:, -1, :]
         return h_h, h_t
 
 
 class CausalEntityProfileEncoder(nn.Module):
-    """Strictly causal (t' < t_q), strictly inductive multi-scale entity role profile encoder."""
+    """
+    CRME-v3 Branch B: Strictly causal (t' < t_q), strictly inductive (zero entity ID embeddings)
+    multi-scale entity role profile encoder.
+    Uses non-persistent GPU CSR buffers built from strictly earlier snapshots t' < t_q
+    at medium (gamma=0.95) and slow (gamma=0.995) exponential decay scales.
+    """
 
     def __init__(self, dim: int, num_e: int, num_t: int, causal_mem: dict, dropout: float = 0.1):
         super().__init__()
@@ -430,12 +609,15 @@ class CausalEntityProfileEncoder(nn.Module):
 
         h_h_long = self.head_proj(torch.cat([s_med, s_slow, s_act], dim=-1)) * s_has
         h_t_long = self.tail_proj(torch.cat([o_med, o_slow, o_act], dim=-1)) * o_has
-        ent_activity = torch.cat([s_act * s_has, o_act * o_has], dim=-1)
+        ent_activity = torch.cat([s_act * s_has, o_act * o_has], dim=-1)  # (B, 4)
         return h_h_long, h_t_long, ent_activity
 
 
 class CausalPairHistoryEncoder(nn.Module):
-    """Strictly causal (t' < t_q), strictly inductive multi-scale pairwise history encoder + recurrence residual."""
+    """
+    CRME-v3 Branch A: Strictly causal (t' < t_q), strictly inductive (zero entity ID embeddings)
+    multi-scale pairwise history encoder + direct/reciprocal causal recurrence residual.
+    """
 
     def __init__(self, dim: int, num_r_total: int, dropout: float = 0.1, use_recur: bool = True):
         super().__init__()
@@ -445,6 +627,7 @@ class CausalPairHistoryEncoder(nn.Module):
         self.pad_rel = num_r_total
         self.use_recur = use_recur
 
+        # Two-head scale-aware pooling over historical pair relations (recent-focused + long-term)
         self.pool_attn = nn.Sequential(
             nn.Linear(4, 32),
             nn.GELU(),
@@ -458,10 +641,19 @@ class CausalPairHistoryEncoder(nn.Module):
         )
 
         if use_recur:
+            # Relation-level (inductive, zero entity IDs) direct persistence & reciprocity weights
             self.rel_recur_w = nn.Parameter(torch.full((num_r_total, 4), 0.25))
             self.rel_recip_w = nn.Parameter(torch.full((num_r_total, 4), 0.10))
-            self.recur_mlp = nn.Sequential(nn.Linear(4, 16), nn.GELU(), nn.Linear(16, 1))
-            self.recip_mlp = nn.Sequential(nn.Linear(4, 16), nn.GELU(), nn.Linear(16, 1))
+            self.recur_mlp = nn.Sequential(
+                nn.Linear(4, 16),
+                nn.GELU(),
+                nn.Linear(16, 1),
+            )
+            self.recip_mlp = nn.Sequential(
+                nn.Linear(4, 16),
+                nn.GELU(),
+                nn.Linear(16, 1),
+            )
         else:
             self.rel_recur_w = None
             self.rel_recip_w = None
@@ -471,24 +663,26 @@ class CausalPairHistoryEncoder(nn.Module):
     def forward(
         self,
         rel_emb_table: nn.Embedding,
-        pair_rels: torch.Tensor,
-        pair_feats: torch.Tensor,
-        pair_summary: torch.Tensor,
+        pair_rels: torch.Tensor,     # (B, K_p) int64
+        pair_feats: torch.Tensor,    # (B, K_p, 4) float
+        pair_summary: torch.Tensor,  # (B, 4) float
     ):
-        B, _ = pair_rels.shape
-        valid = pair_rels < self.pad_rel
-        has_pair = valid.any(dim=1, keepdim=True).float()
+        B, Kp = pair_rels.shape
+        device = pair_rels.device
+        valid = pair_rels < self.pad_rel                        # (B, K_p)
+        has_pair = valid.any(dim=1, keepdim=True).float()       # (B, 1)
 
-        emb = rel_emb_table(pair_rels.clamp(min=0, max=self.pad_rel))
+        safe_rels = pair_rels.clamp(min=0, max=self.pad_rel)
+        emb = rel_emb_table(safe_rels)                          # (B, K_p, D)
         pf = pair_feats.to(emb.dtype)
         ps = pair_summary.to(emb.dtype)
 
-        attn_logits = self.pool_attn(pf)
+        attn_logits = self.pool_attn(pf)                        # (B, K_p, 2)
         attn_logits = attn_logits.masked_fill(~valid.unsqueeze(-1), _mask_neg_value(attn_logits.dtype))
         attn_w = F.softmax(attn_logits, dim=1) * valid.unsqueeze(-1).to(emb.dtype) * has_pair.unsqueeze(-1).to(emb.dtype)
 
-        pooled_0 = (emb * attn_w[:, :, 0:1]).sum(dim=1)
-        pooled_1 = (emb * attn_w[:, :, 1:2]).sum(dim=1)
+        pooled_0 = (emb * attn_w[:, :, 0:1]).sum(dim=1)         # (B, D)
+        pooled_1 = (emb * attn_w[:, :, 1:2]).sum(dim=1)         # (B, D)
         h_pair = self.pair_proj(torch.cat([pooled_0, pooled_1, ps], dim=-1)) * has_pair.to(emb.dtype)
 
         score_recur = None
@@ -498,9 +692,11 @@ class CausalPairHistoryEncoder(nn.Module):
                 r_idx = pair_rels.clamp(min=0, max=self.num_r_total - 1)
                 inv_idx = torch.where(r_idx < self.num_r, r_idx + self.num_r, r_idx - self.num_r)
                 vf = valid.to(emb.dtype)
+                # Direct repetition: past (s, r, o) -> future (s, r, o)
                 w_rec = self.rel_recur_w.to(emb.dtype)[r_idx]
                 s_rec = ((w_rec * pf).sum(dim=-1) + self.recur_mlp(pf).squeeze(-1)) * vf
                 score_recur.scatter_add_(1, r_idx, s_rec)
+                # Reciprocal symmetry: past (o, r, s) [stored as r+R] -> future (s, r, o) [inv_idx = r]
                 w_rcp = self.rel_recip_w.to(emb.dtype)[inv_idx]
                 s_rcp = ((w_rcp * pf).sum(dim=-1) + self.recip_mlp(pf).squeeze(-1)) * vf
                 score_recur.scatter_add_(1, inv_idx, s_rcp)
@@ -509,7 +705,12 @@ class CausalPairHistoryEncoder(nn.Module):
 
 
 class CausalBridgeEncoder(nn.Module):
-    """Optional strictly causal (t' < t_q) long-range 2-hop common-neighbor bridge encoder."""
+    """
+    Strictly causal (t' < t_q), strictly inductive (zero entity IDs) long-range 2-hop
+    common-neighbor bridge encoder: encodes (s --r1--> w --r2--> o) relation pairs + recency
+    via relation composition [e(r1) || e(r2) || e(r1)*e(r2) || bridge_feats] and context-aware
+    confidence attention pooling.
+    """
 
     def __init__(self, dim: int, num_r_total: int, dropout: float = 0.1):
         super().__init__()
@@ -521,27 +722,31 @@ class CausalBridgeEncoder(nn.Module):
             nn.GELU(),
             nn.Dropout(dropout),
         )
-        self.attn_net = nn.Sequential(nn.Linear(dim + 3, 64), nn.GELU(), nn.Linear(64, 1))
+        self.attn_net = nn.Sequential(
+            nn.Linear(dim + 3, 64),
+            nn.GELU(),
+            nn.Linear(64, 1),
+        )
 
     def forward(
         self,
         rel_emb_table: nn.Embedding,
-        bridge_rels: torch.Tensor,
-        bridge_feats: torch.Tensor,
-        bridge_summary: torch.Tensor,
+        bridge_rels: torch.Tensor,     # (B, K_b, 2) int64
+        bridge_feats: torch.Tensor,    # (B, K_b, 3) float
+        bridge_summary: torch.Tensor,  # (B, 3) float
     ):
         r1 = bridge_rels[:, :, 0]
         r2 = bridge_rels[:, :, 1]
-        valid = (r1 < self.pad_rel) & (r2 < self.pad_rel)
-        has_br = valid.any(dim=1, keepdim=True).float()
+        valid = (r1 < self.pad_rel) & (r2 < self.pad_rel)          # (B, K_b)
+        has_br = valid.any(dim=1, keepdim=True).float()            # (B, 1)
 
-        e1 = rel_emb_table(r1.clamp(min=0, max=self.pad_rel))
-        e2 = rel_emb_table(r2.clamp(min=0, max=self.pad_rel))
+        e1 = rel_emb_table(r1.clamp(min=0, max=self.pad_rel))      # (B, K_b, D)
+        e2 = rel_emb_table(r2.clamp(min=0, max=self.pad_rel))      # (B, K_b, D)
         bf = bridge_feats.to(e1.dtype)
         bs = bridge_summary.to(e1.dtype)
 
-        h_each = self.comp_mlp(torch.cat([e1, e2, e1 * e2, bf], dim=-1))
-        logits = self.attn_net(torch.cat([h_each, bf], dim=-1)).squeeze(-1)
+        h_each = self.comp_mlp(torch.cat([e1, e2, e1 * e2, bf], dim=-1))  # (B, K_b, D)
+        logits = self.attn_net(torch.cat([h_each, bf], dim=-1)).squeeze(-1)  # (B, K_b)
         logits = logits.masked_fill(~valid, _mask_neg_value(logits.dtype))
         w = F.softmax(logits, dim=-1) * valid.to(e1.dtype) * has_br.to(e1.dtype)
         h_bridge = (h_each * w.unsqueeze(-1)).sum(dim=1) * has_br.to(e1.dtype)
@@ -550,10 +755,12 @@ class CausalBridgeEncoder(nn.Module):
 
 class MultiSourceConfidenceFusion(nn.Module):
     """
-    Stage-2 Multi-Source Confidence Arbitration:
+    CRME-v3 Branches C + D:
+      - High-order head-tail role interaction: MLP([h_h * h_t, |h_h - h_t|])
       - Multi-scale entity short+long blending
-      - Head-tail role compatibility interaction: MLP([h_h * h_t || |h_h - h_t|])
-      - Reliability-conditioned 5-way (or 6-way with bridges) bottleneck gate
+      - Confidence-driven 5-way (or 6-way with causal bridges) bottleneck gated arbitration over
+        (h_ht, h_pair, h_h, h_t, h_inter[, h_bridge]) conditioned on reliability summary e_all
+      - Stage-2 fusion ablation modes: 'conf_gate' (default), 'plain_gate', 'mean', 'concat'
       - Residual LayerNorm refinement + context-conditioned recurrence gate
     """
 
@@ -602,7 +809,17 @@ class MultiSourceConfidenceFusion(nn.Module):
             self.out_ffn = None
             self.out_norm = None
 
+        self.branch_norms = nn.ModuleList([nn.LayerNorm(dim) for _ in range(self.num_branches)])
+
         if stage2_fusion == "conf_gate":
+            # Dedicated evidence-reliability simplex router driven strictly by 14-D (or 17-D) e_all
+            # so low-dimensional reliability statistics are never drowned by 5*D feature concatenation.
+            self.rel_router = nn.Sequential(
+                nn.Linear(evidence_dim, 64),
+                nn.LayerNorm(64),
+                nn.GELU(),
+                nn.Linear(64, self.num_branches),
+            )
             self.gate_net = nn.Sequential(
                 nn.Linear(self.num_branches * dim + evidence_dim, dim),
                 nn.LayerNorm(dim),
@@ -610,9 +827,17 @@ class MultiSourceConfidenceFusion(nn.Module):
                 nn.Dropout(dropout),
                 nn.Linear(dim, self.num_branches * dim),
             )
-            self.recur_gate = nn.Sequential(nn.Linear(dim + evidence_dim, 64), nn.GELU(), nn.Linear(64, 1))
+            # Non-saturating adaptive recurrence gate (softplus, zeroed when pair absent)
+            self.recur_gate = nn.Sequential(
+                nn.Linear(dim + evidence_dim, 64),
+                nn.LayerNorm(64),
+                nn.GELU(),
+                nn.Linear(64, 1),
+            )
             self.concat_proj = None
         elif stage2_fusion == "plain_gate":
+            self.rel_router = None
+            # Same bottleneck multi-way gate WITHOUT confidence/reliability summary e_all
             self.gate_net = nn.Sequential(
                 nn.Linear(self.num_branches * dim, dim),
                 nn.LayerNorm(dim),
@@ -620,18 +845,30 @@ class MultiSourceConfidenceFusion(nn.Module):
                 nn.Dropout(dropout),
                 nn.Linear(dim, self.num_branches * dim),
             )
-            self.recur_gate = nn.Sequential(nn.Linear(dim, 64), nn.GELU(), nn.Linear(64, 1))
+            self.recur_gate = nn.Sequential(
+                nn.Linear(dim, 64),
+                nn.LayerNorm(64),
+                nn.GELU(),
+                nn.Linear(64, 1),
+            )
             self.concat_proj = None
         elif stage2_fusion == "concat":
+            self.rel_router = None
             self.gate_net = None
             self.concat_proj = nn.Linear(self.num_branches * dim, dim)
-            self.recur_gate = nn.Sequential(nn.Linear(dim, 64), nn.GELU(), nn.Linear(64, 1))
+            self.recur_gate = nn.Sequential(
+                nn.Linear(dim, 64),
+                nn.LayerNorm(64),
+                nn.GELU(),
+                nn.Linear(64, 1),
+            )
         elif stage2_fusion == "mean":
+            self.rel_router = None
             self.gate_net = None
             self.concat_proj = None
             self.recur_gate = None
         else:
-            raise ValueError(f"Unknown stage2_fusion: {stage2_fusion}")
+            raise ValueError(f"Unknown v3 stage2_fusion: {stage2_fusion}")
 
     def combine_entity_roles(
         self,
@@ -667,43 +904,137 @@ class MultiSourceConfidenceFusion(nn.Module):
         e_all: torch.Tensor,
         h_bridge: torch.Tensor = None,
     ):
-        branches = [h_ht, h_pair, h_h, h_t, h_inter]
+        raw_branches = [h_ht, h_pair, h_h, h_t, h_inter]
         if self.use_bridge:
-            branches.append(h_bridge if h_bridge is not None else torch.zeros_like(h_h))
+            raw_branches.append(h_bridge if h_bridge is not None else torch.zeros_like(h_h))
+
+        # Strictly causal per-branch availability mask (B, num_branches)
+        has_ht = (e_all[:, 0] > 0.5) & (h_ht.abs().sum(dim=-1) > 1e-6)
+        has_pair = (e_all[:, 6] > 0.5) & (h_pair.abs().sum(dim=-1) > 1e-6)
+        has_h = h_h.abs().sum(dim=-1) > 1e-6
+        has_t = h_t.abs().sum(dim=-1) > 1e-6
+        has_inter = (has_h & has_t) if self.use_inter else torch.zeros_like(has_h)
+        avail_list = [has_ht, has_pair, has_h, has_t, has_inter]
+        if self.use_bridge:
+            has_br = (e_all[:, 14] > 0.5) & (raw_branches[5].abs().sum(dim=-1) > 1e-6)
+            avail_list.append(has_br)
+        avail_mask = torch.stack(avail_list, dim=-1)  # (B, num_branches) bool
+        # Guard against completely cold queries with zero history across all branches
+        all_empty = ~avail_mask.any(dim=1)
+        if all_empty.any():
+            avail_mask = avail_mask.clone()
+            avail_mask[all_empty, 2] = True
+            avail_mask[all_empty, 3] = True
+        avail_f = avail_mask.to(h_h.dtype)
+
+        # Normalize each active branch to comparable variance; keep absent branches strictly 0
+        branches = [
+            self.branch_norms[i](b) * avail_f[:, i:i+1]
+            for i, b in enumerate(raw_branches)
+        ]
         cat_b = torch.cat(branches, dim=-1)
 
         if self.stage2_fusion == "conf_gate":
-            gates = torch.sigmoid(self.gate_net(torch.cat([cat_b, e_all], dim=-1)))
-            g_tuple = gates.chunk(self.num_branches, dim=-1)
+            # 1) Source-level reliability simplex weights w_src from e_all ONLY (zero on missing sources)
+            rel_logits = self.rel_router(e_all)
+            rel_logits = rel_logits.masked_fill(~avail_mask, _mask_neg_value(rel_logits.dtype))
+            w_src = F.softmax(rel_logits, dim=-1) * avail_f  # (B, num_branches), sums to 1 over available
+            # 2) Fine-grained channel modulation gated by source reliability (scaled by num_branches for stable variance)
+            ch_gates = torch.sigmoid(self.gate_net(torch.cat([cat_b, e_all], dim=-1)))
+            ch_tuple = ch_gates.chunk(self.num_branches, dim=-1)
+            scale_k = float(self.num_branches)
+            g_tuple = tuple(w_src[:, i:i+1] * scale_k * cg * avail_f[:, i:i+1] for i, cg in enumerate(ch_tuple))
             h_sum = sum(g * b for g, b in zip(g_tuple, branches))
         elif self.stage2_fusion == "plain_gate":
+            w_src = avail_f / avail_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
             gates = torch.sigmoid(self.gate_net(cat_b))
-            g_tuple = gates.chunk(self.num_branches, dim=-1)
+            g_tuple = tuple(cg * avail_f[:, i:i+1] for i, cg in enumerate(gates.chunk(self.num_branches, dim=-1)))
             h_sum = sum(g * b for g, b in zip(g_tuple, branches))
         elif self.stage2_fusion == "concat":
+            w_src = avail_f / avail_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
             h_sum = self.concat_proj(cat_b)
-            ones_g = torch.ones_like(h_h)
-            g_tuple = tuple(ones_g for _ in range(self.num_branches))
+            g_tuple = tuple(avail_f[:, i:i+1].expand_as(h_h) for i in range(self.num_branches))
+        else:  # 'mean'
+            w_src = avail_f / avail_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
+            h_sum = sum(w_src[:, i:i+1] * b for i, b in enumerate(branches))
+            g_tuple = tuple(w_src[:, i:i+1].expand_as(h_h) for i in range(self.num_branches))
+
+        if self.use_inter:
+            h_fused = self.out_norm(h_sum + self.out_ffn(h_sum))
         else:
-            h_sum = sum(branches) / float(self.num_branches)
-            w_g = h_h.new_full(h_h.shape, 1.0 / float(self.num_branches))
-            g_tuple = tuple(w_g for _ in range(self.num_branches))
+            h_fused = h_sum
 
-        h_fused = self.out_norm(h_sum + self.out_ffn(h_sum)) if self.use_inter else h_sum
-
+        has_pair_f = (e_all[:, 6:7] > 0.5).to(h_fused.dtype)
         if self.stage2_fusion == "conf_gate":
-            gamma_rec = 2.0 * torch.sigmoid(self.recur_gate(torch.cat([h_fused, e_all], dim=-1)))
+            # Non-saturating softplus adaptive recurrence multiplier, strictly 0 when pair absent
+            gamma_rec = F.softplus(self.recur_gate(torch.cat([h_fused, e_all], dim=-1))) * has_pair_f
         elif self.stage2_fusion in ("plain_gate", "concat"):
-            gamma_rec = 2.0 * torch.sigmoid(self.recur_gate(h_fused))
+            gamma_rec = F.softplus(self.recur_gate(h_fused)) * has_pair_f
         else:
-            gamma_rec = h_fused.new_ones((h_fused.shape[0], 1))
-        return h_fused, gamma_rec, g_tuple
+            gamma_rec = has_pair_f
+        return h_fused, gamma_rec, g_tuple, w_src
 
 
-class CRME(nn.Module):
+class GatedAggregation(nn.Module):
     """
-    CRME: Confidence-Aware Multi-Scale Causal Relational Multi-Path Enhancement for TKGs.
-    100% strictly causal (t' < t_q) and 100% strictly inductive (zero entity ID embedding tables).
+    Section 3.6 & CRME Stage-2 (Eqs. 16-17, 4.11):
+    Gated Relation Graph Information Aggregation + Table 4 ablation strategies
+    + CRME v2 evidence-aware gating ('conf_2way' and 'conf_3way').
+    """
+
+    def __init__(self, dim: int, fusion_mode: str = "gate", evidence_dim: int = 6):
+        super().__init__()
+        self.fusion_mode = fusion_mode
+        self.evidence_dim = evidence_dim
+        if fusion_mode == "gate":
+            self.gate_linear = nn.Linear(3 * dim, dim)
+        elif fusion_mode == "conf_2way":
+            self.gate_linear = nn.Linear(3 * dim + evidence_dim, dim)
+        elif fusion_mode == "conf_3way":
+            self.gate_linear = nn.Linear(3 * dim + evidence_dim, 3 * dim)
+        elif fusion_mode == "concat":
+            self.concat_linear = nn.Linear(3 * dim, dim)
+        elif fusion_mode in ("main", "mean"):
+            pass
+        else:
+            raise ValueError(f"Unknown fusion_mode: {fusion_mode}")
+
+    def forward(
+        self,
+        h_ht: torch.Tensor,
+        h_h: torch.Tensor,
+        h_t: torch.Tensor,
+        ht_evidence: torch.Tensor = None,
+    ) -> torch.Tensor:
+        if self.fusion_mode == "gate":
+            g = torch.sigmoid(self.gate_linear(torch.cat([h_ht, h_h, h_t], dim=-1)))
+            return g * h_ht + (1.0 - g) * (h_h + h_t)
+        elif self.fusion_mode == "conf_2way":
+            if ht_evidence is None:
+                ht_evidence = h_ht.new_zeros((h_ht.shape[0], self.evidence_dim))
+            g = torch.sigmoid(self.gate_linear(torch.cat([h_ht, h_h, h_t, ht_evidence], dim=-1)))
+            return g * h_ht + (1.0 - g) * (h_h + h_t)
+        elif self.fusion_mode == "conf_3way":
+            if ht_evidence is None:
+                ht_evidence = h_ht.new_zeros((h_ht.shape[0], self.evidence_dim))
+            gates = torch.sigmoid(self.gate_linear(torch.cat([h_ht, h_h, h_t, ht_evidence], dim=-1)))
+            g_ht, g_h, g_t = gates.chunk(3, dim=-1)
+            return g_ht * h_ht + g_h * h_h + g_t * h_t
+        elif self.fusion_mode == "main":
+            return h_ht
+        elif self.fusion_mode == "mean":
+            return (h_ht + h_h + h_t) / 3.0
+        elif self.fusion_mode == "concat":
+            return self.concat_linear(torch.cat([h_ht, h_h, h_t], dim=-1))
+
+
+class RME(nn.Module):
+    """
+    Unified RME (CIKM '25) & CRME (Confidence-aware Relational Multi-Path Enhancement) network.
+
+    Set model_type='rme' (default ht_agg='len-weight') or model_type='crme' (ht_agg='confidence')
+    with CRME confidence head, mean-baseline marginal contribution pseudo-labels, Stage-1
+    confidence-weighted H-T aggregation, and multi-task loss L = L_pred + lambda_conf * L_conf.
     """
 
     def __init__(
@@ -712,22 +1043,31 @@ class CRME(nn.Module):
         num_e: int,
         num_t: int,
         csr: dict,
-        causal_mem: dict = None,
         dim: int = 256,
         history_len: int = 3,
         decay_lambda: float = 0.9,
-        max_paths: int = 10,
+        max_paths: int = 8,
+        fusion_mode: str = "gate",
+        ht_agg: str = "len-weight",
         dropout: float = 0.1,
         tie_decoder: bool = False,
+        model_type: str = "rme",
         conf_tau: float = 1.0,
         conf_lambda: float = 0.1,
-        use_pair: bool = True,
-        use_recur: bool = True,
-        use_ent_long: bool = True,
-        use_inter: bool = True,
-        use_ht_conf: bool = True,
-        stage2_fusion: str = "conf_gate",
-        use_bridge: bool = False,
+        use_baseline_sub: bool = True,
+        crme_version: str = "v1",
+        v2_stage1_mode: str = "prior_logit",
+        v2_conf_ctx: bool = True,
+        v2_conf_loss: str = "counterfactual",
+        v2_stage2_gate: str = "conf_3way",
+        causal_mem: dict = None,
+        v3_use_pair: bool = True,
+        v3_use_recur: bool = True,
+        v3_use_ent_long: bool = True,
+        v3_use_inter: bool = True,
+        v3_use_ht_conf: bool = True,
+        v3_stage2_fusion: str = "conf_gate",
+        v3_use_bridge: bool = False,
     ):
         super().__init__()
         self.num_r_total = num_r_total
@@ -736,60 +1076,110 @@ class CRME(nn.Module):
         self.history_len = history_len
         self.decay_lambda = decay_lambda
         self.tie_decoder = tie_decoder
+        self.model_type = model_type
         self.conf_tau = conf_tau
         self.conf_lambda = conf_lambda
-        self.use_pair = use_pair
-        self.use_recur = use_recur
-        self.use_ent_long = use_ent_long
-        self.use_inter = use_inter
-        self.use_ht_conf = use_ht_conf
-        self.stage2_fusion = stage2_fusion
-        self.use_bridge = use_bridge
+        self.use_baseline_sub = use_baseline_sub
+        self.crme_version = crme_version
+        self.v2_stage1_mode = v2_stage1_mode
+        self.v2_conf_ctx = v2_conf_ctx
+        self.v2_conf_loss = v2_conf_loss
+        self.v2_stage2_gate = v2_stage2_gate
+        self.v3_use_pair = v3_use_pair
+        self.v3_use_recur = v3_use_recur
+        self.v3_use_ent_long = v3_use_ent_long
+        self.v3_use_inter = v3_use_inter
+        self.v3_use_ht_conf = v3_use_ht_conf
+        self.v3_stage2_fusion = v3_stage2_fusion
+        self.v3_use_bridge = v3_use_bridge
+
+        if model_type == "crme":
+            if crme_version == "v3":
+                ht_agg = "confidence_v2"
+                v2_stage1_mode = "prior_logit" if v3_use_ht_conf else "len_weight"
+                self.v2_stage1_mode = v2_stage1_mode
+                fusion_mode = "multisource_v3"
+            elif crme_version == "v2":
+                ht_agg = "confidence_v2"
+                if fusion_mode == "gate" and v2_stage2_gate in ("conf_3way", "conf_2way"):
+                    fusion_mode = v2_stage2_gate
+            else:
+                ht_agg = "confidence"
+        self.ht_agg = ht_agg
+        self.fusion_mode = fusion_mode
 
         self.rel_emb = nn.Embedding(num_r_total + 1, dim, padding_idx=self.pad_rel)
+
         self.ht_encoder = HTPathEncoder(
-            dim=dim, max_paths=max_paths, dropout=dropout, use_ht_conf=use_ht_conf, use_conf_ctx=True
-        )
-        self.shared_encoder = SharedPathEncoder(dim=dim, num_e=num_e, num_t=num_t, csr=csr, dropout=dropout)
-
-        ev_dim = 17 if use_bridge else 14
-        self.fusion = MultiSourceConfidenceFusion(
             dim=dim,
-            evidence_dim=ev_dim,
+            max_paths=max_paths,
+            ht_agg=ht_agg,
             dropout=dropout,
-            use_inter=use_inter,
-            use_ent_long=use_ent_long,
-            stage2_fusion=stage2_fusion,
-            use_bridge=use_bridge,
+            v2_stage1_mode=v2_stage1_mode,
+            v2_conf_ctx=v2_conf_ctx,
         )
-        self.ent_profile_encoder = (
-            CausalEntityProfileEncoder(dim=dim, num_e=num_e, num_t=num_t, causal_mem=causal_mem, dropout=dropout)
-            if (use_ent_long and causal_mem is not None)
-            else None
-        )
-        self.pair_encoder = (
-            CausalPairHistoryEncoder(dim=dim, num_r_total=num_r_total, dropout=dropout, use_recur=use_recur)
-            if use_pair
-            else None
-        )
-        self.bridge_encoder = (
-            CausalBridgeEncoder(dim=dim, num_r_total=num_r_total, dropout=dropout) if use_bridge else None
+        self.shared_encoder = SharedPathEncoder(
+            dim=dim, num_e=num_e, num_t=num_t, csr=csr, dropout=dropout
         )
 
-        self.decoder_R = None if tie_decoder else nn.Parameter(torch.empty(num_r_total, dim))
+        if model_type == "crme" and crme_version == "v3":
+            self.fusion = None
+            ev_dim = 17 if v3_use_bridge else 14
+            self.v3_fusion = MultiSourceConfidenceFusion(
+                dim=dim, evidence_dim=ev_dim, dropout=dropout,
+                use_inter=v3_use_inter, use_ent_long=v3_use_ent_long,
+                stage2_fusion=v3_stage2_fusion, use_bridge=v3_use_bridge,
+            )
+            if v3_use_ent_long and causal_mem is not None:
+                self.ent_profile_encoder = CausalEntityProfileEncoder(
+                    dim=dim, num_e=num_e, num_t=num_t, causal_mem=causal_mem, dropout=dropout
+                )
+            else:
+                self.ent_profile_encoder = None
+            if v3_use_pair:
+                self.pair_encoder = CausalPairHistoryEncoder(
+                    dim=dim, num_r_total=num_r_total, dropout=dropout, use_recur=v3_use_recur
+                )
+            else:
+                self.pair_encoder = None
+            if v3_use_bridge:
+                self.bridge_encoder = CausalBridgeEncoder(
+                    dim=dim, num_r_total=num_r_total, dropout=dropout
+                )
+            else:
+                self.bridge_encoder = None
+            # Decoupled Path-Only Counterfactual Information-Gain Probe (zero extra role head needed!):
+            # Trained on reached paths (h_p) and null path (0) with detached R_mat so it measures exact
+            # pointwise path information gain Delta_k^cf = log P_path(r_q | p_k) - log P_path(r_q | 0)
+            # without h_pair/score_recur credit-stealing.
+            self.path_aux_proj = nn.Sequential(
+                nn.LayerNorm(dim),
+                nn.Linear(dim, dim),
+                nn.GELU(),
+                nn.Linear(dim, dim),
+                nn.LayerNorm(dim),
+            )
+            self.role_aux_proj = None
+            self.path_role_norm = None
+        else:
+            self.fusion = GatedAggregation(dim=dim, fusion_mode=fusion_mode)
+            self.v3_fusion = None
+            self.ent_profile_encoder = None
+            self.pair_encoder = None
+            self.bridge_encoder = None
+            self.role_aux_proj = None
+            self.path_aux_proj = None
+            self.path_role_norm = None
+
+        if not tie_decoder:
+            self.decoder_R = nn.Parameter(torch.empty(num_r_total, dim))
+        else:
+            self.decoder_R = None
+
         self._init_parameters()
 
-    def load_state_dict(self, state_dict, strict: bool = True, **kwargs):
-        # Seamless compatibility if loading checkpoints saved with earlier 'v3_fusion.*' key prefix,
-        # and PyTorch 2.0.0 compatibility (avoid passing unsupported 'assign' kwarg unconditionally).
-        if any(k.startswith("v3_fusion.") for k in state_dict.keys()):
-            state_dict = {
-                (k.replace("v3_fusion.", "fusion.", 1) if k.startswith("v3_fusion.") else k): v
-                for k, v in state_dict.items()
-            }
-        return super().load_state_dict(state_dict, strict=strict, **kwargs)
-
     def _init_parameters(self):
+        """Xavier initialization (Section 4.1.3)."""
         for name, p in self.named_parameters():
             if "bias" in name or "norm" in name:
                 if "weight" in name:
@@ -798,25 +1188,37 @@ class CRME(nn.Module):
                     nn.init.zeros_(p)
             elif p.dim() >= 2:
                 nn.init.xavier_uniform_(p)
-        with torch.no_grad():
-            nn.init.normal_(self.ht_encoder.conf_head.mlp[-1].weight, mean=0.0, std=0.02)
-            nn.init.zeros_(self.ht_encoder.conf_head.mlp[-1].bias)
-            self.ht_encoder.alpha_conf.fill_(0.5)
-            self.ht_encoder.alpha_len.fill_(1.0)
-            self.ht_encoder.alpha_dt.fill_(0.5)
-            if self.pair_encoder is not None and self.pair_encoder.use_recur:
+        # Preserve clean small init on CRME-v2/v3 ContextConfidenceHead and recurrence priors
+        if self.ht_agg == "confidence_v2":
+            with torch.no_grad():
+                nn.init.normal_(self.ht_encoder.conf_head.mlp[-1].weight, mean=0.0, std=0.02)
+                nn.init.zeros_(self.ht_encoder.conf_head.mlp[-1].bias)
+                # softplus(-0.4328) ~= 0.50, softplus(0.5413) ~= 1.00
+                self.ht_encoder.alpha_conf.fill_(-0.4328)
+                self.ht_encoder.alpha_len.fill_(0.5413)
+                self.ht_encoder.alpha_dt.fill_(-0.4328)
+        if self.pair_encoder is not None and self.pair_encoder.use_recur:
+            with torch.no_grad():
                 self.pair_encoder.rel_recur_w.fill_(0.25)
                 self.pair_encoder.rel_recip_w.fill_(0.10)
                 nn.init.normal_(self.pair_encoder.recur_mlp[-1].weight, mean=0.0, std=0.02)
                 nn.init.zeros_(self.pair_encoder.recur_mlp[-1].bias)
                 nn.init.normal_(self.pair_encoder.recip_mlp[-1].weight, mean=0.0, std=0.02)
                 nn.init.zeros_(self.pair_encoder.recip_mlp[-1].bias)
+        if self.v3_fusion is not None:
+            with torch.no_grad():
+                if self.v3_fusion.rel_router is not None:
+                    nn.init.normal_(self.v3_fusion.rel_router[-1].weight, mean=0.0, std=0.02)
+                    nn.init.zeros_(self.v3_fusion.rel_router[-1].bias)
+                if self.v3_fusion.recur_gate is not None:
+                    nn.init.normal_(self.v3_fusion.recur_gate[-1].weight, mean=0.0, std=0.02)
+                    # softplus(0.55) ~= 1.00 initial non-saturating recurrence scale
+                    self.v3_fusion.recur_gate[-1].bias.fill_(0.55)
+        with torch.no_grad():
             self.rel_emb.weight[self.pad_rel].zero_()
 
     def get_decoder_R(self) -> torch.Tensor:
-        if self.tie_decoder:
-            return self.rel_emb.weight[:self.num_r_total]
-        return self.decoder_R
+        return self.rel_emb.weight[:self.num_r_total] if self.tie_decoder else self.decoder_R
 
     def forward(
         self,
@@ -835,20 +1237,28 @@ class CRME(nn.Module):
         bridge_feats: torch.Tensor = None,
         bridge_summary: torch.Tensor = None,
     ):
-        B = e_s.shape[0]
+        # Shared-Head & Shared-Tail short-range TCN encoding
         h_h_short, h_t_short = self.shared_encoder(
             self.rel_emb.weight, e_s, e_o, t_q, self.history_len, self.decay_lambda
         )
-        if self.ent_profile_encoder is not None:
-            h_h_long, h_t_long, ent_act = self.ent_profile_encoder(self.rel_emb.weight, e_s, e_o, t_q)
+
+        # CRME-v3 multi-scale entity role profile & head-tail interaction
+        if self.v3_fusion is not None:
+            if self.ent_profile_encoder is not None:
+                h_h_long, h_t_long, ent_act = self.ent_profile_encoder(self.rel_emb.weight, e_s, e_o, t_q)
+            else:
+                h_h_long = None
+                h_t_long = None
+                ent_act = h_h_short.new_zeros((e_s.shape[0], 4))
+            h_h, h_t, h_inter = self.v3_fusion.combine_entity_roles(
+                h_h_short, h_t_short, h_h_long=h_h_long, h_t_long=h_t_long, ent_activity=ent_act
+            )
         else:
-            h_h_long, h_t_long = None, None
-            ent_act = h_h_short.new_zeros((B, 4))
+            h_h, h_t = h_h_short, h_t_short
+            h_inter = None
+            ent_act = None
 
-        h_h, h_t, h_inter = self.fusion.combine_entity_roles(
-            h_h_short, h_t_short, h_h_long=h_h_long, h_t_long=h_t_long, ent_activity=ent_act
-        )
-
+        # Stage-1: Encode H-T paths (v1 thesis confidence, v2/v3 context+prior confidence, or RME ht_agg)
         h_ht, aux = self.ht_encoder(
             self.rel_emb,
             path_rels,
@@ -860,112 +1270,223 @@ class CRME(nn.Module):
             h_t=h_t,
             history_len=self.history_len,
         )
+        aux["h_ht"] = h_ht
         aux["h_h"] = h_h
         aux["h_t"] = h_t
 
-        if self.pair_encoder is not None and pair_rels is not None:
-            h_pair, score_recur = self.pair_encoder(self.rel_emb, pair_rels, pair_feats, pair_summary)
-            p_sum = pair_summary.to(h_h.dtype)
-        else:
-            h_pair = torch.zeros_like(h_h)
-            score_recur = None
-            p_sum = h_h.new_zeros((B, 4))
-
-        ht_ev = aux["ht_evidence"]
-        if self.use_bridge:
-            if self.bridge_encoder is not None and bridge_rels is not None:
-                h_bridge, b_sum = self.bridge_encoder(self.rel_emb, bridge_rels, bridge_feats, bridge_summary)
-            else:
-                h_bridge = torch.zeros_like(h_h)
-                b_sum = h_h.new_zeros((B, 3))
-            e_all = torch.cat([ht_ev, p_sum, ent_act.to(h_h.dtype), b_sum], dim=-1)
-        else:
-            h_bridge, b_sum = None, None
-            e_all = torch.cat([ht_ev, p_sum, ent_act.to(h_h.dtype)], dim=-1)
-
-        h_fused, gamma_rec, gates = self.fusion.fuse(h_ht, h_pair, h_h, h_t, h_inter, e_all, h_bridge=h_bridge)
         R_mat = self.get_decoder_R()
-        scores = torch.matmul(h_fused, R_mat.t()) / math.sqrt(self.dim)
-        if score_recur is not None:
-            scores = scores + gamma_rec * score_recur
 
-        aux.update({
-            "h_pair": h_pair,
-            "h_inter": h_inter,
-            "h_bridge": h_bridge,
-            "pair_summary": p_sum,
-            "bridge_summary": b_sum,
-            "ent_activity": ent_act.to(h_h.dtype),
-            "score_recur": score_recur,
-            "gamma_rec": gamma_rec,
-            "gates": gates,
-        })
+        if self.v3_fusion is not None:
+            B = e_s.shape[0]
+            if self.pair_encoder is not None and pair_rels is not None:
+                h_pair, score_recur = self.pair_encoder(self.rel_emb, pair_rels, pair_feats, pair_summary)
+                p_sum = pair_summary.to(h_h.dtype)
+            else:
+                h_pair = torch.zeros_like(h_h)
+                score_recur = None
+                p_sum = h_h.new_zeros((B, 4))
+
+            ht_ev = aux.get("ht_evidence")
+            if ht_ev is None:
+                ht_ev = h_h.new_zeros((B, 6))
+            if self.v3_use_bridge:
+                if self.bridge_encoder is not None and bridge_rels is not None:
+                    h_bridge, b_sum = self.bridge_encoder(self.rel_emb, bridge_rels, bridge_feats, bridge_summary)
+                else:
+                    h_bridge = torch.zeros_like(h_h)
+                    b_sum = h_h.new_zeros((B, 3))
+                e_all = torch.cat([ht_ev, p_sum, ent_act.to(h_h.dtype), b_sum], dim=-1)  # (B, 17)
+            else:
+                h_bridge = None
+                b_sum = None
+                e_all = torch.cat([ht_ev, p_sum, ent_act.to(h_h.dtype)], dim=-1)  # (B, 14)
+
+            h_fused, gamma_rec, v3_gates, v3_src_weights = self.v3_fusion.fuse(
+                h_ht, h_pair, h_h, h_t, h_inter, e_all, h_bridge=h_bridge
+            )
+            scores = torch.matmul(h_fused, R_mat.t()) / math.sqrt(self.dim)
+            if score_recur is not None:
+                scores = scores + gamma_rec * score_recur
+
+            aux["h_pair"] = h_pair
+            aux["h_inter"] = h_inter
+            aux["h_bridge"] = h_bridge
+            aux["pair_summary"] = p_sum
+            aux["bridge_summary"] = b_sum
+            aux["ent_activity"] = ent_act.to(h_h.dtype)
+            aux["score_recur"] = score_recur
+            aux["gamma_rec"] = gamma_rec
+            aux["v3_gates"] = v3_gates
+            aux["v3_src_weights"] = v3_src_weights
+        else:
+            # Stage-2: Inter-type gated aggregation (evidence-aware in CRME v2, standard gate in RME/CRME v1)
+            h_fused = self.fusion(h_ht, h_h, h_t, ht_evidence=aux.get("ht_evidence"))
+            scores = torch.matmul(h_fused, R_mat.t()) / math.sqrt(self.dim)
+
         if return_aux:
             return scores, aux
         return scores
 
-    def compute_confidence_loss(self, aux: dict, target_r: torch.Tensor) -> torch.Tensor:
-        """Counterfactual fused log-likelihood gain pseudo-labels, strictly gradient-isolated to conf_head."""
-        h_paths = aux["h_paths"]
-        path_valid = aux["path_valid"]
-        conf_logits = aux["conf_logits_detached"]
+    def compute_confidence_loss(
+        self,
+        aux: dict,
+        target_r: torch.Tensor,
+        loss_type: str = "softmax",
+        cand_space: str = "2R",
+    ) -> torch.Tensor:
+        """
+        CRME v1 (Eqs. 4.1-4.5, 4.8): mean-baseline marginal contribution pseudo-labels.
+        CRME v2 / v3 ('counterfactual'): exact counterfactual fused log-likelihood gain
+          Delta_p^cf = log P(r_q | Fusion(h_p, context, e_p_neutral))
+                     - log P(r_q | Fusion(0,   context, e_0))
+          c_p = sigmoid(Delta_p^cf / tau)
+        Aligned with the real Stage-2 gate + softmax decoder, non-degenerate for single-path queries,
+        and strictly detached so L_conf trains only the confidence head without distorting encoders.
+        """
+        h_paths = aux["h_paths"]                          # (B, M, D)
+        path_valid = aux["path_valid"]                    # (B, M) bool
+        conf_logits = aux["conf_logits_detached"]         # (B, M)
 
-        if (not self.use_ht_conf) or conf_logits is None or not path_valid.any():
+        if conf_logits is None or not path_valid.any():
+            return h_paths.new_tensor(0.0)
+
+        if self.crme_version in ("v2", "v3") and (self.v2_conf_loss == "none" or (self.crme_version == "v3" and not self.v3_use_ht_conf)):
             return h_paths.new_tensor(0.0)
 
         with torch.no_grad():
-            R_mat = self.get_decoder_R()
+            R_mat = self.get_decoder_R()                  # (|R|, D)
             B, M, D = h_paths.shape
-            h_h, h_t = aux["h_h"], aux["h_t"]
-            path_struct = aux["path_struct"]
-            scale = 1.0 / math.sqrt(self.dim)
 
-            flat_valid = path_valid.view(-1)
-            q_idx = torch.arange(B, device=h_paths.device).unsqueeze(1).expand(B, M).reshape(-1)[flat_valid]
-            hp_v = h_paths.reshape(B * M, D)[flat_valid]
-            hh_v, ht_v, tgt_v = h_h[q_idx], h_t[q_idx], target_r[q_idx]
+            if self.crme_version in ("v2", "v3") and self.v2_conf_loss == "counterfactual":
+                h_h = aux["h_h"]
+                h_t = aux["h_t"]
+                path_struct = aux["path_struct"]
+                scale = 1.0 / math.sqrt(self.dim)
 
-            ps_v = path_struct.reshape(B * M, 4)[flat_valid]
-            ones_v = hp_v.new_ones((hp_v.shape[0], 1))
-            log1_v = hp_v.new_full((hp_v.shape[0], 1), math.log(2.0) / math.log(1.0 + max(M, 1)))
-            half_v = hp_v.new_full((hp_v.shape[0], 1), 0.5)
-            inv_len_v = ps_v[:, 0:1]
-            inv_dt_v = 1.0 / (ps_v[:, 1:2] * float(max(self.history_len, 1))).clamp(min=1.0)
-            ev_ht_v = torch.cat([ones_v, log1_v, half_v, half_v, inv_len_v, inv_dt_v], dim=-1)
+                flat_valid = path_valid.view(-1)
+                q_idx = torch.arange(B, device=h_paths.device).unsqueeze(1).expand(B, M).reshape(-1)[flat_valid]
+                hp_v = h_paths.reshape(B * M, D)[flat_valid]
+                hh_v = h_h[q_idx]
+                ht_v = h_t[q_idx]
+                tgt_v = target_r[q_idx]
 
-            h_pair, h_inter, h_bridge = aux["h_pair"], aux["h_inter"], aux.get("h_bridge")
-            p_sum, b_sum, ent_act, s_rec = aux["pair_summary"], aux.get("bridge_summary"), aux["ent_activity"], aux["score_recur"]
+                ps_v = path_struct.reshape(B * M, 4)[flat_valid]
+                ones_v = hp_v.new_ones((hp_v.shape[0], 1))
+                log1_v = hp_v.new_full((hp_v.shape[0], 1), math.log(2.0) / math.log(1.0 + max(M, 1)))
+                half_v = hp_v.new_full((hp_v.shape[0], 1), 0.5)
+                inv_len_v = ps_v[:, 0:1]
+                inv_dt_v = (1.0 / (ps_v[:, 1:2] * float(max(self.history_len, 1))).clamp(min=1.0))
+                ev_ht_v = torch.cat([ones_v, log1_v, half_v, half_v, inv_len_v, inv_dt_v], dim=-1)
 
-            zero_ht = torch.zeros_like(h_h)
-            if self.use_bridge:
-                zero_ev = torch.cat([h_h.new_zeros((B, 6)), p_sum, ent_act, b_sum], dim=-1)
-                e_all_v = torch.cat([ev_ht_v, p_sum[q_idx], ent_act[q_idx], b_sum[q_idx]], dim=-1)
-                hb_q = h_bridge[q_idx] if h_bridge is not None else None
+                if self.v3_fusion is not None and self.path_aux_proj is not None:
+                    # Exact decoupled counterfactual path information gain (Pointwise Mutual Information):
+                    #   Delta_k^cf = log P_path(r_q | p_k) - log P_path(r_q | null_path=0)
+                    # Compares candidate path p_k against the learned null-path marginal prior (zero h_pair stealing)
+                    h_null = self.path_aux_proj(torch.zeros((1, D), device=h_paths.device, dtype=h_paths.dtype))
+                    null_logits = (torch.matmul(h_null, R_mat.t()) * scale).expand(B, -1)
+                    if cand_space == "R":
+                        null_logits = null_logits[:, : self.num_r_total // 2]
+                    if loss_type == "bce":
+                        base_lp = F.logsigmoid(null_logits).gather(1, target_r.unsqueeze(1)).squeeze(1)
+                    else:
+                        base_lp = F.log_softmax(null_logits, dim=-1).gather(1, target_r.unsqueeze(1)).squeeze(1)
+
+                    h_p_only = self.path_aux_proj(hp_v)
+                    p_logits = torch.matmul(h_p_only, R_mat.t()) * scale
+                    if cand_space == "R":
+                        p_logits = p_logits[:, : self.num_r_total // 2]
+                    if loss_type == "bce":
+                        p_lp = F.logsigmoid(p_logits).gather(1, tgt_v.unsqueeze(1)).squeeze(1)
+                    else:
+                        p_lp = F.log_softmax(p_logits, dim=-1).gather(1, tgt_v.unsqueeze(1)).squeeze(1)
+                elif self.v3_fusion is not None:
+                    h_pair = aux["h_pair"]
+                    h_inter = aux["h_inter"]
+                    h_bridge = aux.get("h_bridge")
+                    p_sum = aux["pair_summary"]
+                    b_sum = aux.get("bridge_summary")
+                    ent_act = aux["ent_activity"]
+                    s_rec = aux["score_recur"]
+
+                    zero_ht = torch.zeros_like(h_h)
+                    if self.v3_use_bridge:
+                        zero_ev = torch.cat([h_h.new_zeros((B, 6)), p_sum, ent_act, b_sum], dim=-1)
+                        e_all_v = torch.cat([ev_ht_v, p_sum[q_idx], ent_act[q_idx], b_sum[q_idx]], dim=-1)
+                        hb_q = h_bridge[q_idx] if h_bridge is not None else None
+                    else:
+                        zero_ev = torch.cat([h_h.new_zeros((B, 6)), p_sum, ent_act], dim=-1)
+                        e_all_v = torch.cat([ev_ht_v, p_sum[q_idx], ent_act[q_idx]], dim=-1)
+                        hb_q = None
+                    h_base_fused, g_rec_0, _, _ = self.v3_fusion.fuse(
+                        zero_ht, h_pair, h_h, h_t, h_inter, zero_ev, h_bridge=h_bridge
+                    )
+                    base_logits = torch.matmul(h_base_fused, R_mat.t()) * scale
+                    if s_rec is not None:
+                        base_logits = base_logits + g_rec_0 * s_rec
+                    if cand_space == "R":
+                        base_logits = base_logits[:, : self.num_r_total // 2]
+                    if loss_type == "bce":
+                        base_lp = F.logsigmoid(base_logits).gather(1, target_r.unsqueeze(1)).squeeze(1)
+                    else:
+                        base_lp = F.log_softmax(base_logits, dim=-1).gather(1, target_r.unsqueeze(1)).squeeze(1)
+
+                    h_p_fused, g_rec_v, _, _ = self.v3_fusion.fuse(
+                        hp_v, h_pair[q_idx], hh_v, ht_v, h_inter[q_idx], e_all_v, h_bridge=hb_q
+                    )
+                    p_logits = torch.matmul(h_p_fused, R_mat.t()) * scale
+                    if s_rec is not None:
+                        p_logits = p_logits + g_rec_v * s_rec[q_idx]
+                    if cand_space == "R":
+                        p_logits = p_logits[:, : self.num_r_total // 2]
+                    if loss_type == "bce":
+                        p_lp = F.logsigmoid(p_logits).gather(1, tgt_v.unsqueeze(1)).squeeze(1)
+                    else:
+                        p_lp = F.log_softmax(p_logits, dim=-1).gather(1, tgt_v.unsqueeze(1)).squeeze(1)
+                else:
+                    zero_ht = torch.zeros_like(h_h)
+                    zero_ev = h_h.new_zeros((B, self.fusion.evidence_dim))
+                    h_base_fused = self.fusion(zero_ht, h_h, h_t, ht_evidence=zero_ev)
+                    base_logits = torch.matmul(h_base_fused, R_mat.t()) * scale
+                    if cand_space == "R":
+                        base_logits = base_logits[:, : self.num_r_total // 2]
+                    if loss_type == "bce":
+                        base_lp = F.logsigmoid(base_logits).gather(1, target_r.unsqueeze(1)).squeeze(1)
+                    else:
+                        base_lp = F.log_softmax(base_logits, dim=-1).gather(1, target_r.unsqueeze(1)).squeeze(1)
+
+                    ev_v = ev_ht_v if self.fusion.fusion_mode in ("conf_2way", "conf_3way") else None
+                    h_p_fused = self.fusion(hp_v, hh_v, ht_v, ht_evidence=ev_v)
+                    p_logits = torch.matmul(h_p_fused, R_mat.t()) * scale
+                    if cand_space == "R":
+                        p_logits = p_logits[:, : self.num_r_total // 2]
+                    if loss_type == "bce":
+                        p_lp = F.logsigmoid(p_logits).gather(1, tgt_v.unsqueeze(1)).squeeze(1)
+                    else:
+                        p_lp = F.log_softmax(p_logits, dim=-1).gather(1, tgt_v.unsqueeze(1)).squeeze(1)
+
+                delta_flat = h_paths.new_zeros((B * M,))
+                delta_flat[flat_valid] = p_lp - base_lp[q_idx]
+                delta_p = delta_flat.view(B, M)
             else:
-                zero_ev = torch.cat([h_h.new_zeros((B, 6)), p_sum, ent_act], dim=-1)
-                e_all_v = torch.cat([ev_ht_v, p_sum[q_idx], ent_act[q_idx]], dim=-1)
-                hb_q = None
+                R_target = R_mat[target_r]                # (B, D)
+                pv_f = path_valid.float()                 # (B, M)
+                s_p = torch.einsum("bmd,bd->bm", h_paths, R_target) / math.sqrt(self.dim)
+                if self.use_baseline_sub:
+                    cnt = pv_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+                    h_base = (h_paths * pv_f.unsqueeze(-1)).sum(dim=1) / cnt
+                    s_base = (h_base * R_target).sum(dim=-1, keepdim=True) / math.sqrt(self.dim)
+                    delta_p = s_p - s_base
+                else:
+                    delta_p = s_p
 
-            h_base_fused, g_rec_0, _ = self.fusion.fuse(zero_ht, h_pair, h_h, h_t, h_inter, zero_ev, h_bridge=h_bridge)
-            base_logits = torch.matmul(h_base_fused, R_mat.t()) * scale
-            if s_rec is not None:
-                base_logits = base_logits + g_rec_0 * s_rec
-            base_lp = F.log_softmax(base_logits, dim=-1).gather(1, target_r.unsqueeze(1)).squeeze(1)
+            c_pseudo = torch.sigmoid(delta_p / max(self.conf_tau, 1e-6))
 
-            h_p_fused, g_rec_v, _ = self.fusion.fuse(hp_v, h_pair[q_idx], hh_v, ht_v, h_inter[q_idx], e_all_v, h_bridge=hb_q)
-            p_logits = torch.matmul(h_p_fused, R_mat.t()) * scale
-            if s_rec is not None:
-                p_logits = p_logits + g_rec_v * s_rec[q_idx]
-            p_lp = F.log_softmax(p_logits, dim=-1).gather(1, tgt_v.unsqueeze(1)).squeeze(1)
-
-            delta_flat = h_paths.new_zeros((B * M,))
-            delta_flat[flat_valid] = p_lp - base_lp[q_idx]
-            c_pseudo = torch.sigmoid(delta_flat.view(B, M) / max(self.conf_tau, 1e-6))
-
+        # Weakly-supervised BCE over valid candidate paths
         bce = F.binary_cross_entropy_with_logits(conf_logits, c_pseudo, reduction="none") * path_valid.float()
         has_valid = path_valid.any(dim=1).float()
         per_q_bce = bce.sum(dim=1) / path_valid.float().sum(dim=1).clamp(min=1.0)
-        return (per_q_bce * has_valid).sum() / has_valid.sum().clamp(min=1.0)
+        denom_q = has_valid.sum().clamp(min=1.0)
+        return (per_q_bce * has_valid).sum() / denom_q
 
     def compute_loss(
         self,
@@ -975,28 +1496,107 @@ class CRME(nn.Module):
         neg_weight: float = 1.0,
         aux: dict = None,
         return_components: bool = False,
+        loss_type: str = "softmax",
+        cand_space: str = "2R",
     ):
-        log_probs = F.log_softmax(scores, dim=-1)
-        pos_loss = -log_probs.gather(1, target_r.unsqueeze(1)).squeeze(1).mean()
-
-        if neg_rels is not None and neg_weight > 0.0:
-            probs = torch.exp(log_probs)
-            valid_neg = neg_rels < self.num_r_total
-            safe_neg = neg_rels.clamp(min=0, max=self.num_r_total - 1)
-            neg_probs = probs.gather(1, safe_neg)
-            neg_log = torch.log((1.0 - neg_probs).clamp(min=1e-7)) * valid_neg.float()
-            neg_loss = -neg_log.sum(dim=1).mean()
-            pred_loss = pos_loss + neg_weight * neg_loss
+        """
+        RME Eq. (20) prediction loss + CRME Eq. (4.12-4.13) multi-task confidence loss:
+            L = L_pred + lambda_conf * L_conf
+        Supports optional loss_type='bce' (HEDRA Eq. 16 independent Sigmoid BCE) and
+        cand_space='R' (forward-only R-way relation candidates) for controlled ablations.
+        """
+        if cand_space == "R":
+            num_r = self.num_r_total // 2
+            if (target_r >= num_r).any():
+                raise ValueError("cand_space='R' requires forward-only target_r in [0, R)")
+            active_scores = scores[:, :num_r]
+        elif cand_space == "2R":
+            active_scores = scores
         else:
-            pred_loss = pos_loss
+            raise ValueError(f"Unknown cand_space: {cand_space!r}")
 
-        if aux is not None and self.conf_lambda > 0.0:
-            conf_loss = self.compute_confidence_loss(aux, target_r)
+        active_n = active_scores.shape[1]
+
+        if loss_type == "softmax":
+            log_probs = F.log_softmax(active_scores, dim=-1)
+            pos_loss = F.nll_loss(log_probs, target_r, reduction="none")
+
+            if neg_rels is not None and neg_weight > 0.0:
+                probs = log_probs.exp()
+                valid_neg = (neg_rels < active_n) & (neg_rels != target_r.unsqueeze(1))
+                safe_neg = neg_rels.clamp(min=0, max=active_n - 1)
+                neg_p = probs.gather(1, safe_neg)
+                neg_term = -torch.log((1.0 - neg_p).clamp(min=1e-6)) * valid_neg.float()
+                denom = valid_neg.float().sum(dim=1).clamp(min=1.0)
+                neg_loss = (neg_term.sum(dim=1) / denom) * (valid_neg.any(dim=1).float())
+                pred_loss = (pos_loss + neg_weight * neg_loss).mean()
+            else:
+                pred_loss = pos_loss.mean()
+        elif loss_type == "bce":
+            y = torch.zeros_like(active_scores)
+            y.scatter_(1, target_r.unsqueeze(1), 1.0)
+            pred_loss = F.binary_cross_entropy_with_logits(active_scores, y, reduction="none").sum(dim=-1).mean()
+        else:
+            raise ValueError(f"Unknown loss_type: {loss_type!r}")
+
+        # Train Path-Only Counterfactual Oracle Probe on reached paths + null path (detached R_mat)
+        # so Delta_k^cf = log P_path(r_q | p_k) - log P_path(r_q | 0) is exact calibrated path information gain
+        if (
+            self.model_type == "crme"
+            and self.crme_version == "v3"
+            and self.v3_use_ht_conf
+            and self.path_aux_proj is not None
+            and aux is not None
+        ):
+            R_det = self.get_decoder_R().detach()
+            if cand_space == "R":
+                R_det = R_det[: self.num_r_total // 2]
+            scale = 1.0 / math.sqrt(self.dim)
+            B_p, M_p, D_p = aux["h_paths"].shape
+
+            # 1) Null-path marginal prior calibration P_path(r | 0) over all batch targets
+            h_null = self.path_aux_proj(torch.zeros((1, D_p), device=scores.device, dtype=scores.dtype))
+            null_logits = (torch.matmul(h_null, R_det.t()) * scale).expand(B_p, -1)
+            if loss_type == "bce":
+                y_n = torch.zeros_like(null_logits)
+                y_n.scatter_(1, target_r.unsqueeze(1), 1.0)
+                l_null_aux = F.binary_cross_entropy_with_logits(null_logits, y_n, reduction="none").sum(dim=-1).mean()
+            else:
+                l_null_aux = F.cross_entropy(null_logits, target_r)
+
+            # 2) Individual reached-path calibration P_path(r | p_k)
+            rc_mask = aux["reached_mask"]
+            if rc_mask.any():
+                flat_rc = rc_mask.view(-1)
+                q_rc = torch.arange(B_p, device=scores.device).unsqueeze(1).expand(B_p, M_p).reshape(-1)[flat_rc]
+                hp_rc = aux["h_paths"].reshape(B_p * M_p, D_p)[flat_rc]
+                h_p_only = self.path_aux_proj(hp_rc)
+                pr_logits = torch.matmul(h_p_only, R_det.t()) * scale
+                tgt_rc = target_r[q_rc]
+                if loss_type == "bce":
+                    y_p = torch.zeros_like(pr_logits)
+                    y_p.scatter_(1, tgt_rc.unsqueeze(1), 1.0)
+                    l_path_aux = F.binary_cross_entropy_with_logits(pr_logits, y_p, reduction="none").sum(dim=-1).mean()
+                else:
+                    l_path_aux = F.cross_entropy(pr_logits, tgt_rc)
+                pred_loss = pred_loss + 0.05 * (l_null_aux + l_path_aux)
+            else:
+                pred_loss = pred_loss + 0.05 * l_null_aux
+
+        conf_loss = scores.new_tensor(0.0)
+        total_loss = pred_loss
+        if self.model_type == "crme" and aux is not None and self.conf_lambda > 0.0:
+            conf_loss = self.compute_confidence_loss(aux, target_r, loss_type=loss_type, cand_space=cand_space)
             total_loss = pred_loss + self.conf_lambda * conf_loss
-        else:
-            conf_loss = pred_loss.new_tensor(0.0)
-            total_loss = pred_loss
 
         if return_components:
             return total_loss, pred_loss, conf_loss
         return total_loss
+
+
+# Clean alias for CRME
+class CRME(RME):
+    def __init__(self, *args, **kwargs):
+        kwargs["model_type"] = "crme"
+        kwargs["ht_agg"] = "confidence"
+        super().__init__(*args, **kwargs)

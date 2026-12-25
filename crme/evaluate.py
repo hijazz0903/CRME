@@ -45,8 +45,9 @@ def _compute_filtered_ranks(
         trues = filter_dict.get((int(es_np[i]), int(eo_np[i]), int(tq_np[i])))
         if trues is not None and len(trues) > 1:
             tg = int(tg_np[i])
+            max_c = scores.shape[1]
             for r_other in trues:
-                if r_other != tg:
+                if r_other != tg and r_other < max_c:
                     rows_to_mask.append(i)
                     cols_to_mask.append(r_other)
     if rows_to_mask:
@@ -76,12 +77,17 @@ def evaluate_split(
     bridge_feats: np.ndarray = None,
     bridge_summary: np.ndarray = None,
     filter_dict: dict = None,
+    cand_space: str = "2R",
 ):
     """
     Evaluate relation prediction under the raw setting (and optionally time-aware filtered
     setting when filter_dict is provided), ranking over all 2 * num_r candidate relations
-    with deterministic tie handling.
+    (or forward-only num_r relations when cand_space='R') with deterministic tie handling.
     """
+    if cand_space == "R" and bidirectional:
+        raise ValueError("cand_space='R' requires bidirectional=False")
+    if cand_space not in ("2R", "R"):
+        raise ValueError(f"Unknown cand_space: {cand_space!r}")
     model.eval()
     n = len(quads)
     ranks_fwd = []
@@ -115,6 +121,8 @@ def evaluate_split(
             kw_f.update({"bridge_rels": b_r, "bridge_feats": b_f, "bridge_summary": b_s})
 
         scores_f = model(e_s, e_o, t_q, pr, pd, pl, path_reached=prc, **kw_f)
+        if cand_space == "R":
+            scores_f = scores_f[:, :num_r]
         ranks_fwd.append(_compute_ranks(scores_f, r_gt, tie_policy=tie_policy))
         if filter_dict is not None:
             franks_fwd.append(_compute_filtered_ranks(scores_f, r_gt, e_s, e_o, t_q, filter_dict, tie_policy=tie_policy))

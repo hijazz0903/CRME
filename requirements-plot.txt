@@ -1,0 +1,3 @@
+# Optional plotting and PDF diagram rendering dependencies
+matplotlib>=3.7.0
+pymupdf>=1.24.0

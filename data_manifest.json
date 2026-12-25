@@ -1,0 +1,396 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-23T15:52:44.565963+00:00",
+  "datasets": {
+    "ICEWS14": {
+      "directory": "data/ICEWS14",
+      "required_files": {
+        "train.txt": {
+          "sha256": "228da10c44ae0a5babc439c76e063ee8094352da7270b299b0b0a6778cddd0f4",
+          "line_count": 74845,
+          "size_bytes": 970796
+        },
+        "valid.txt": {
+          "sha256": "b046fe729601246f0b52fceff371e7cb668b63669aee812ddf392cad4fcd8196",
+          "line_count": 8514,
+          "size_bytes": 112855
+        },
+        "test.txt": {
+          "sha256": "1ce0a75fbdc1d1e041efe290f44948722327c65a9ea09a728060b2c34d3474bd",
+          "line_count": 7371,
+          "size_bytes": 98434
+        },
+        "stat.txt": {
+          "sha256": "590d6632d8efd57bdd13dcab133dc0fcd848103f651766fe47ba4316a1db2547",
+          "line_count": 1,
+          "size_bytes": 10
+        }
+      },
+      "stat_values": [
+        7128,
+        230,
+        0
+      ],
+      "timestamp_range": {
+        "min": 1,
+        "max": 365
+      },
+      "cross_split_s_o_t_overlap_pairs": 0,
+      "split_metadata": {
+        "train": {
+          "quadruple_count": 74845,
+          "timestamp_min": 1,
+          "timestamp_max": 304,
+          "unique_timestamps": 304
+        },
+        "valid": {
+          "quadruple_count": 8514,
+          "timestamp_min": 305,
+          "timestamp_max": 334,
+          "unique_timestamps": 30
+        },
+        "test": {
+          "quadruple_count": 7371,
+          "timestamp_min": 335,
+          "timestamp_max": 365,
+          "unique_timestamps": 31
+        }
+      },
+      "cross_split_overlap_assertions": [
+        {
+          "splits": [
+            "train",
+            "valid"
+          ],
+          "count": 0
+        },
+        {
+          "splits": [
+            "train",
+            "test"
+          ],
+          "count": 0
+        },
+        {
+          "splits": [
+            "valid",
+            "test"
+          ],
+          "count": 0
+        }
+      ]
+    },
+    "ICEWS18": {
+      "directory": "data/ICEWS18",
+      "required_files": {
+        "train.txt": {
+          "sha256": "9286740be7f5937bb6c790234fd5ca7032d8efb55038d2705463653027fe0dfc",
+          "line_count": 373018,
+          "size_bytes": 7172075
+        },
+        "valid.txt": {
+          "sha256": "197ae2ef72efb2c813946dbe97b563ee2a900c801fa2567d8873b022fa8bebb4",
+          "line_count": 45995,
+          "size_bytes": 905538
+        },
+        "test.txt": {
+          "sha256": "19c1874c4129931da3c60780195b635a857e1c6ba1ebc34b2df879922276db77",
+          "line_count": 49545,
+          "size_bytes": 976326
+        },
+        "stat.txt": {
+          "sha256": "b1900c43004035800b73bf1ae5a6b9b3dcba1b2215ac095f3b84b8dba329da8f",
+          "line_count": 1,
+          "size_bytes": 13
+        }
+      },
+      "stat_values": [
+        23033,
+        256,
+        0
+      ],
+      "timestamp_range": {
+        "min": 0,
+        "max": 303
+      },
+      "cross_split_s_o_t_overlap_pairs": 0,
+      "split_metadata": {
+        "train": {
+          "quadruple_count": 373018,
+          "timestamp_min": 0,
+          "timestamp_max": 239,
+          "unique_timestamps": 240
+        },
+        "valid": {
+          "quadruple_count": 45995,
+          "timestamp_min": 240,
+          "timestamp_max": 269,
+          "unique_timestamps": 30
+        },
+        "test": {
+          "quadruple_count": 49545,
+          "timestamp_min": 270,
+          "timestamp_max": 303,
+          "unique_timestamps": 34
+        }
+      },
+      "cross_split_overlap_assertions": [
+        {
+          "splits": [
+            "train",
+            "valid"
+          ],
+          "count": 0
+        },
+        {
+          "splits": [
+            "train",
+            "test"
+          ],
+          "count": 0
+        },
+        {
+          "splits": [
+            "valid",
+            "test"
+          ],
+          "count": 0
+        }
+      ]
+    },
+    "GDELT_REGCN": {
+      "directory": "data/GDELT_REGCN",
+      "required_files": {
+        "train.txt": {
+          "sha256": "85d64f4c4db6c0e280334af4a81d1b8ca518667d41e1a4c236e1dca82454863c",
+          "line_count": 1734399,
+          "size_bytes": 41400721
+        },
+        "valid.txt": {
+          "sha256": "dc287c1a674d6df5765d537b1c0e0f873492e59c22ba62c795bc617f8eb08272",
+          "line_count": 238765,
+          "size_bytes": 5761141
+        },
+        "test.txt": {
+          "sha256": "8821082240448adbc4f718a2702fdff51a1c3f1264f14d1ff74883378063f851",
+          "line_count": 305241,
+          "size_bytes": 7363889
+        },
+        "stat.txt": {
+          "sha256": "1912b3088232ea6823394ccbd58ccdaa72eb6bf5429e592666177be6e3fe8ef7",
+          "line_count": 1,
+          "size_bytes": 10
+        }
+      },
+      "stat_values": [
+        7691,
+        240,
+        0
+      ],
+      "timestamp_range": {
+        "min": 0,
+        "max": 44625
+      },
+      "cross_split_s_o_t_overlap_pairs": 0,
+      "split_metadata": {
+        "train": {
+          "quadruple_count": 1734399,
+          "timestamp_min": 0,
+          "timestamp_max": 34545,
+          "unique_timestamps": 2138
+        },
+        "valid": {
+          "quadruple_count": 238765,
+          "timestamp_min": 34560,
+          "timestamp_max": 38865,
+          "unique_timestamps": 265
+        },
+        "test": {
+          "quadruple_count": 305241,
+          "timestamp_min": 38880,
+          "timestamp_max": 44625,
+          "unique_timestamps": 348
+        }
+      },
+      "cross_split_overlap_assertions": [
+        {
+          "splits": [
+            "train",
+            "valid"
+          ],
+          "count": 0
+        },
+        {
+          "splits": [
+            "train",
+            "test"
+          ],
+          "count": 0
+        },
+        {
+          "splits": [
+            "valid",
+            "test"
+          ],
+          "count": 0
+        }
+      ]
+    },
+    "YAGO": {
+      "directory": "data/YAGO",
+      "required_files": {
+        "train.txt": {
+          "sha256": "31f78c30627ffe143940a5dadf06562602944e58f1c766481e894a366561f7ec",
+          "line_count": 161540,
+          "size_bytes": 2843046
+        },
+        "valid.txt": {
+          "sha256": "c99d9d520264a9f0f8ef5774436f0d3941fbb3637181b6f2ad0dd665da9d2bb2",
+          "line_count": 19523,
+          "size_bytes": 348037
+        },
+        "test.txt": {
+          "sha256": "9b2c808c89f9045ddbc92983b84e88333fa1ce695abacd4f2531d47d9df5248a",
+          "line_count": 20026,
+          "size_bytes": 356959
+        },
+        "stat.txt": {
+          "sha256": "49cf9bb1e0340938ab7da557e7c50168d05a8ecdf1207c9425cb1b041f903eed",
+          "line_count": 1,
+          "size_bytes": 13
+        }
+      },
+      "stat_values": [
+        10623,
+        10,
+        189
+      ],
+      "timestamp_range": {
+        "min": 0,
+        "max": 188
+      },
+      "cross_split_s_o_t_overlap_pairs": 0,
+      "split_metadata": {
+        "train": {
+          "quadruple_count": 161540,
+          "timestamp_min": 0,
+          "timestamp_max": 177,
+          "unique_timestamps": 178
+        },
+        "valid": {
+          "quadruple_count": 19523,
+          "timestamp_min": 178,
+          "timestamp_max": 182,
+          "unique_timestamps": 5
+        },
+        "test": {
+          "quadruple_count": 20026,
+          "timestamp_min": 183,
+          "timestamp_max": 188,
+          "unique_timestamps": 6
+        }
+      },
+      "cross_split_overlap_assertions": [
+        {
+          "splits": [
+            "train",
+            "valid"
+          ],
+          "count": 0
+        },
+        {
+          "splits": [
+            "train",
+            "test"
+          ],
+          "count": 0
+        },
+        {
+          "splits": [
+            "valid",
+            "test"
+          ],
+          "count": 0
+        }
+      ]
+    },
+    "WIKI": {
+      "directory": "data/WIKI",
+      "required_files": {
+        "train.txt": {
+          "sha256": "ea9bdc1ee6c2fbfd5e138004271579bf7c7eaef127c089796b396cc2abb1307e",
+          "line_count": 539286,
+          "size_bytes": 9256586
+        },
+        "valid.txt": {
+          "sha256": "d9fb60e43b9e6ed970c6c63f1252d2bb5b3ed60eb1384a51e4b771d624350663",
+          "line_count": 67538,
+          "size_bytes": 1256583
+        },
+        "test.txt": {
+          "sha256": "3e70736c25102f85faac7e0763263d67b113a3698e71efac72bb4dc2f84c9d79",
+          "line_count": 63110,
+          "size_bytes": 1176440
+        },
+        "stat.txt": {
+          "sha256": "6dc7a849dd77bbb4a88220d34636ded1f7fb879c6d4e8a0bc74bc1ae99fe146f",
+          "line_count": 1,
+          "size_bytes": 13
+        }
+      },
+      "stat_values": [
+        12554,
+        24,
+        232
+      ],
+      "timestamp_range": {
+        "min": 0,
+        "max": 231
+      },
+      "cross_split_s_o_t_overlap_pairs": 0,
+      "split_metadata": {
+        "train": {
+          "quadruple_count": 539286,
+          "timestamp_min": 0,
+          "timestamp_max": 210,
+          "unique_timestamps": 211
+        },
+        "valid": {
+          "quadruple_count": 67538,
+          "timestamp_min": 211,
+          "timestamp_max": 221,
+          "unique_timestamps": 11
+        },
+        "test": {
+          "quadruple_count": 63110,
+          "timestamp_min": 222,
+          "timestamp_max": 231,
+          "unique_timestamps": 10
+        }
+      },
+      "cross_split_overlap_assertions": [
+        {
+          "splits": [
+            "train",
+            "valid"
+          ],
+          "count": 0
+        },
+        {
+          "splits": [
+            "train",
+            "test"
+          ],
+          "count": 0
+        },
+        {
+          "splits": [
+            "valid",
+            "test"
+          ],
+          "count": 0
+        }
+      ]
+    }
+  }
+}

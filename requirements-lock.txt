@@ -1,0 +1,8 @@
+# Verified reference environment on 2026-12-23
+# Python 3.11.6, Windows development host, PyTorch CUDA runtime 12.6
+# Linux note: install the matching official PyTorch CUDA wheel for the host driver/runtime
+# before installing this file. Do not use a CPU wheel when CUDA reproduction is intended.
+torch==2.14.0+cu126
+numpy==2.3.5
+matplotlib==3.11.2
+pymupdf==1.28.2
